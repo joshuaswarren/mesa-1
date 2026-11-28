@@ -321,11 +321,11 @@ build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
          coord = nir_u2u32(b, coord);
 
       if (layered) {
-         __auto_type _ao43 = nir_channel(b, coord, 0);
-         __auto_type _ao44 = nir_channel(b, coord, 1);
-         __auto_type _ao45 = nir_load_layer_id(b);
-         coord = nir_vec3(b, _ao43, _ao44,
-            _ao45);
+         __auto_type _ao52 = nir_channel(b, coord, 0);
+         __auto_type _ao53 = nir_channel(b, coord, 1);
+         __auto_type _ao54 = nir_load_layer_id(b);
+         coord = nir_vec3(b, _ao52, _ao53,
+            _ao54);
       }
 
       b->shader->info.fs.uses_sample_shading |= source_msaa;

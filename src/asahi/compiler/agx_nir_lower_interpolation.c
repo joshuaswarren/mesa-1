@@ -139,17 +139,17 @@ interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
 static nir_def *
 interpolate_flat(nir_builder *b, nir_def *coefficients)
 {
-   __auto_type _ao0 = nir_load_is_first_fan_agx(b);
-   __auto_type _ao1 = nir_channel(b, coefficients, 1);
-   __auto_type _ao2 = nir_channel(b, coefficients, 2);
+   __auto_type _ao11 = nir_load_is_first_fan_agx(b);
+   __auto_type _ao12 = nir_channel(b, coefficients, 1);
+   __auto_type _ao13 = nir_channel(b, coefficients, 2);
    /* Same value anywhere, so just take the constant (affine) component. For
     * triangle fans with the first provoking vertex, the CF layout is slightly
     * different. I am unsure why, but Apple does the same and the bcsel is
     * required for corrctness.
     */
-   return nir_bcsel(b, _ao0,
-      _ao1,
-      _ao2);
+   return nir_bcsel(b, _ao11,
+      _ao12,
+      _ao13);
 }
 
 static enum glsl_interp_mode
@@ -276,11 +276,11 @@ fix_g17g_constant_interpolation(nir_builder *b, nir_intrinsic_instr *intr,
          .component = nir_intrinsic_component(intr) + c,
          .interp_mode = INTERP_MODE_SMOOTH,
          .io_semantics = nir_intrinsic_io_semantics(intr));
-      __auto_type _ao11 = nir_channel(b, &intr->def, c);
-      __auto_type _ao12 = nir_f2fN(b, nir_channel(b, cf, 2), intr->def.bit_size);
+      __auto_type _ao14 = nir_channel(b, &intr->def, c);
+      __auto_type _ao15 = nir_f2fN(b, nir_channel(b, cf, 2), intr->def.bit_size);
       values[c] = nir_bcsel(
-         b, cf_valid(b, cf), _ao11,
-         _ao12);
+         b, cf_valid(b, cf), _ao14,
+         _ao15);
    }
    nir_def_rewrite_uses_after(&intr->def,
                              nir_vec(b, values, intr->def.num_components));
