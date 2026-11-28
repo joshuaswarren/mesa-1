@@ -229,8 +229,10 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
       if (samples != NULL)
          coverage = nir_iand(b, coverage, nir_u2u32(b, samples));
 
+      __auto_type _ao46 = nir_u2u32(b, sample);
+      __auto_type _ao47 = nir_imm_int(b, 1);
       nir_def *covered = nir_ubitfield_extract(
-         b, coverage, nir_u2u32(b, sample), nir_imm_int(b, 1));
+         b, coverage, _ao46, _ao47);
 
       cond = nir_iand(b, cond, nir_ine_imm(b, covered, 0));
    } else if (samples != NULL) {
@@ -424,8 +426,11 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          !util_format_is_pure_integer(logical_format) && !raw_r11g11b10;
 
       if (x_alpha) {
-         value = nir_vec4(b, nir_channel(b, value, 0), nir_channel(b, value, 1),
-                          nir_channel(b, value, 2),
+         __auto_type _ao48 = nir_channel(b, value, 0);
+         __auto_type _ao49 = nir_channel(b, value, 1);
+         __auto_type _ao50 = nir_channel(b, value, 2);
+         value = nir_vec4(b, _ao48, _ao49,
+            _ao50,
                           nir_imm_floatN_t(b, 1.0, value->bit_size));
          write_mask |= BITFIELD_BIT(3);
       }

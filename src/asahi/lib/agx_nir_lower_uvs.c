@@ -102,8 +102,10 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    else
       base = nir_imm_intN_t(b, ctx->layout->group_offs[group], 16);
 
-   nir_def *index = nir_iadd(b, nir_iadd_imm(b, base, component),
-                             nir_imul_imm(b, nir_u2u16(b, offset), 4));
+   __auto_type _ao51 = nir_iadd_imm(b, base, component);
+   __auto_type _ao52 = nir_imul_imm(b, nir_u2u16(b, offset), 4);
+   nir_def *index = nir_iadd(b, _ao51,
+      _ao52);
 
    /* LAYER is consumed only by the shared fixed-function scalar. VIEWPORT
     * additionally needs an ordinary flat varying only when the next shader
@@ -201,7 +203,9 @@ agx_nir_lower_default_layer(nir_shader *s)
       return nir_no_progress(impl);
 
    nir_builder b = nir_builder_at(nir_after_impl(impl));
-   nir_store_output(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+   __auto_type _ao53 = nir_imm_int(&b, 0);
+   __auto_type _ao54 = nir_imm_int(&b, 0);
+   nir_store_output(&b, _ao53, _ao54,
                     .src_type = nir_type_uint32,
                     .io_semantics = {.location = VARYING_SLOT_LAYER,
                                      .num_slots = 1},

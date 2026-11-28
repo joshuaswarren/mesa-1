@@ -589,8 +589,10 @@ custom_border_shadow_filtered(nir_builder *b, nir_tex_instr *tex,
    ref = nir_bcsel(b, fixed, nir_fsat(b, ref), ref);
    depth = nir_bcsel(b, fixed, nir_fsat(b, depth), depth);
 
-   nir_def *equality = nir_ior(b, nir_ieq_imm(b, func, PIPE_FUNC_EQUAL),
-                              nir_ieq_imm(b, func, PIPE_FUNC_NOTEQUAL));
+   __auto_type _ao63 = nir_ieq_imm(b, func, PIPE_FUNC_EQUAL);
+   __auto_type _ao64 = nir_ieq_imm(b, func, PIPE_FUNC_NOTEQUAL);
+   nir_def *equality = nir_ior(b, _ao63,
+      _ao64);
    nir_def *probe_ref = nir_bcsel(b, equality,
       nir_imm_floatN_t(b, 0.0, ref->bit_size),
       nir_imm_floatN_t(b, 0.5, ref->bit_size));

@@ -52,8 +52,10 @@ agx_nir_lower_poly_stipple(nir_shader *s)
 
    /* Extract the column from the packed bitfield */
    nir_def *pattern = nir_load_polygon_stipple_agx(b, nir_channel(b, coord, 1));
-   nir_def *bit = nir_ubitfield_extract(b, pattern, nir_channel(b, coord, 0),
-                                        nir_imm_int(b, 1));
+   __auto_type _ao55 = nir_channel(b, coord, 0);
+   __auto_type _ao56 = nir_imm_int(b, 1);
+   nir_def *bit = nir_ubitfield_extract(b, pattern, _ao55,
+      _ao56);
 
    /* Discard fragments where the pattern is 0 */
    nir_demote_if(b, nir_ieq_imm(b, bit, 0));
@@ -137,8 +139,10 @@ lower_native_emrt_handle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                       ? key->link.rt_spill_base : 0;
    index = nir_iadd_imm(b, index, -(int)base);
    nir_def *rt = nir_ushr_imm(b, index, 1);
-   nir_def *offset = nir_iadd(b, nir_imul_imm(b, rt, AGX_G17P_EMRT_DESCRIPTOR_SIZE),
-                            nir_ishl_imm(b, nir_iand_imm(b, index, 1), 5));
+   __auto_type _ao57 = nir_imul_imm(b, rt, AGX_G17P_EMRT_DESCRIPTOR_SIZE);
+   __auto_type _ao58 = nir_ishl_imm(b, nir_iand_imm(b, index, 1), 5);
+   nir_def *offset = nir_iadd(b, _ao57,
+      _ao58);
    offset = nir_iadd_imm(b, offset, base * 32);
    nir_def_replace(&intr->def, nir_bindless_image_agx(b, offset, .desc_set = 0));
    return true;
