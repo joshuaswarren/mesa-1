@@ -6335,12 +6335,9 @@ test_g17g_eot_block_store(void)
          nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
       if (variant == 2)
          coords = nir_undef(&b, 1, 16);
-      __auto_type _ao15 = nir_channel(&b, coords, 0);
-      __auto_type _ao16 = nir_channel(&b, coords, 1);
-      __auto_type _ao17 = nir_imm_int(&b, 0);
       else if (variant == 3)
-         coords = nir_vec3(&b, _ao15,
-         _ao16, _ao17);
+         coords = nir_vec3(&b, nir_channel(&b, coords, 0),
+         nir_channel(&b, coords, 1), nir_imm_int(&b, 0));
 
       nir_image_store_block_agx(
          &b, nir_imm_intN_t(&b, variant == 0 ? 1 : 0, 16),
