@@ -461,6 +461,25 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Random small-shader fuzz for the AGX3 packer: builder-level IR through
+  # agx3_pack_binary; a reject is a fail. The meson test runs strict
+  # in-domain mode; edge probing stays available via -e/-s/-n/-v.
+  test(
+    'agx3_pack_fuzz',
+    executable(
+      'agx3_pack_fuzz_test',
+      files('test/fuzz-agx3-pack.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
+                      idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    args : ['-n', '4096', '-e', 'all', '-x'],
+  )
+
   # The encoder's selection in every exclusive choice group against the first
   # alternative, in table order, whose predicates hold.
   test(
