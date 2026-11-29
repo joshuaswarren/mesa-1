@@ -104,6 +104,10 @@ struct hk_device {
    /* HK_CDM_DEFER_FLUSH (hk_device.c): emit the CDM barrier at the end of
     * each compute batch, not after vkCmdPipelineBarrier2. */
    bool cdm_defer_flush;
+   /* HK_CDM_MINIMAL_SSBO (hk_device.c): use the minimal coherent CDM
+    * barrier set for SSBO-only compute dispatches. Default on for G14G,
+    * where the bisect proved the set; HK_CDM_BARRIER_MASK still wins. */
+   bool cdm_minimal_ssbo;
 
    struct {
       struct u_rwlock lock;

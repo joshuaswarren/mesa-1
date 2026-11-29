@@ -843,10 +843,23 @@ void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
 
 void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
 
+/* True when the launched program exchanges data only through buffer memory:
+ * no texture/sampler state, sampler heap, or txf use. Decided per launch
+ * from the launched program's own info, so driver-internal launches get
+ * classified by their own program rather than by a bound shader.
+ */
+static inline bool
+hk_info_ssbo_only(const struct agx_shader_info *info)
+{
+   return info->texture_state_count == 0 && info->sampler_state_count == 0 &&
+          !info->uses_sampler_heap && !info->uses_txf;
+}
+
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                                  struct agx_cdm_launch_word_0_packed launch,
                                  uint32_t usc, struct agx_grid grid,
-                                 struct agx_workgroup local_size);
+                                 struct agx_workgroup local_size,
+                                 bool ssbo_only);
 
 void hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
                           struct agx_shader_info *info, uint32_t usc,

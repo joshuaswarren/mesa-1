@@ -357,6 +357,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       debug_get_bool_option("HK_CDM_DEFER_FLUSH",
                             pdev->dev.chip == AGX_CHIP_G13G);
 
+   /* Minimal CDM barrier for SSBO-only compute dispatches (mask 0x140:
+    * unk_6 + unk_8). Proven token-digest coherent by the G14G bisect;
+    * other chips keep the full set until they pass the same gate.
+    * HK_CDM_MINIMAL_SSBO=0 disables, =1 opts a chip in for a gate run.
+    * HK_CDM_BARRIER_MASK still overrides everything. */
+   dev->cdm_minimal_ssbo =
+      debug_get_bool_option("HK_CDM_MINIMAL_SSBO",
+                            pdev->dev.chip == AGX_CHIP_G14G);
+
    /* Bounded poll before blocking syncobj waits (see vk_device.sync_wait_poll_us).
     * Off by default; pays CPU to skip wake-up latency on short submit->signal
     * round trips. */

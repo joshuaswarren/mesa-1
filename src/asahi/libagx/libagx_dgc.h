@@ -443,6 +443,29 @@ agx_cdm_barrier_usc(GLOBAL uint32_t *out)
 }
 
 /*
+ * Minimal coherent barrier for SSBO-only compute dispatches on G14G: bits
+ * {unk_6, unk_8} (mask 0x140). A single-bit bisect of the full barrier word
+ * (HK_CDM_BARRIER_MASK) on G14G stock showed every other bit droppable for
+ * pure-compute storage-buffer streams: 0x140 held greedy-token digests
+ * identical to the 0x1FF baseline on 2B/4B mlx decode at ctx 512 and 2048,
+ * deterministic over repeats, while all single-bit masks diverged. The
+ * PBE/texture maintenance bits (unk_0..unk_2) and the USC cache invalidate
+ * are not needed where launches exchange data only through buffer memory.
+ * This is NOT proven for launches that share data with sampling,
+ * image writes, or the VDM; keep agx_cdm_barrier there.
+ */
+static inline GLOBAL uint32_t *
+agx_cdm_barrier_minimal(GLOBAL uint32_t *out)
+{
+   agx_push(out, CDM_BARRIER, cfg) {
+      cfg.unk_6 = true;
+      cfg.unk_8 = true;
+   }
+
+   return out;
+}
+
+/*
  * Barrier at the end of a batch in the deferred CDM flush mode. On G13G it is
  * bits 4-8: the set that the deferred flush was measured with on M1
  * (token digests identical over long streams and repeated runs). Other chips

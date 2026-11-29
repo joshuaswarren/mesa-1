@@ -812,9 +812,12 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cmd->state.cs.cdm_barrier_pending = false;
    }
 
+   /* Driver-internal launches always carry the full designed barrier set:
+    * the minimal set is proven only for user SSBO-only dispatches on the
+    * compute stream. */
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
-                               prog->b.workgroup);
+                               prog->b.workgroup, false);
 
    if (barrier & AGX_BARRIER_ALL)
       cmd->state.cs.cdm_barrier_pending = true;
