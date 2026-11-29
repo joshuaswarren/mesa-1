@@ -150,12 +150,11 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    dispatch(cmd, agx_3d(groupCountX, groupCountY, groupCountZ));
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                       VkDeviceSize offset)
+static void
+hk_cmd_dispatch_indirect_inner(VkCommandBuffer commandBuffer,
+                               uint64_t dispatch_addr)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -164,9 +163,26 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    desc->root.cs.base_group[1] = 0;
    desc->root.cs.base_group[2] = 0;
 
-   uint64_t dispatch_addr = hk_buffer_address(buffer, offset, true);
    assert(dispatch_addr != 0);
 
    desc->root.cs.group_count_addr = dispatch_addr;
    dispatch(cmd, agx_grid_indirect(dispatch_addr));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                       VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+
+   hk_cmd_dispatch_indirect_inner(commandBuffer,
+                                  hk_buffer_address(buffer, offset, true));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                           const VkDispatchIndirect2InfoKHR *pInfo)
+{
+   hk_cmd_dispatch_indirect_inner(commandBuffer,
+                                  pInfo->addressRange.address);
 }

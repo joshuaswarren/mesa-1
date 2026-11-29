@@ -636,15 +636,15 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    return status;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                           uint32_t firstQuery, uint32_t queryCount,
-                           VkBuffer dstBuffer, VkDeviceSize dstOffset,
-                           VkDeviceSize stride, VkQueryResultFlags flags)
+static void
+hk_cmd_copy_query_pool_results(VkCommandBuffer commandBuffer,
+                               VkQueryPool queryPool, uint32_t firstQuery,
+                               uint32_t queryCount, uint64_t dst_addr,
+                               VkDeviceSize dst_stride,
+                               VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
-   VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_flush_if_timestamp(cmd, pool);
@@ -658,11 +658,36 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       .oq_index = pool->oq_queries ? pool->bo->va->addr + pool->query_start : 0,
 
       .first_query = firstQuery,
-      .dst_addr = hk_buffer_address_rw(dst_buffer, dstOffset),
-      .dst_stride = stride,
+      .dst_addr = dst_addr,
+      .dst_stride = dst_stride,
       .reports_per_query = hk_reports_per_query(pool),
       .flags = flags,
    };
 
    libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                           uint32_t firstQuery, uint32_t queryCount,
+                           VkBuffer dstBuffer, VkDeviceSize dstOffset,
+                           VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
+
+   hk_cmd_copy_query_pool_results(commandBuffer, queryPool, firstQuery,
+                                  queryCount,
+                                  hk_buffer_address_rw(dst_buffer, dstOffset),
+                                  stride, flags);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyQueryPoolResultsToMemoryKHR(
+   VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
+   uint32_t queryCount, const VkStridedDeviceAddressRangeKHR *pDstRange,
+   VkAddressCommandFlagsKHR dstFlags, VkQueryResultFlags queryResultFlags)
+{
+   hk_cmd_copy_query_pool_results(commandBuffer, queryPool, firstQuery,
+                                  queryCount, pDstRange->address,
+                                  pDstRange->stride, queryResultFlags);
 }

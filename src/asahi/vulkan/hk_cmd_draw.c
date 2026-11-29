@@ -30,6 +30,7 @@
 
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/libagx/compression.h"
+#include "util/stack_array.h"
 #include "asahi/libagx/libagx.h"
 #include "asahi/libagx/query.h"
 #include "asahi/libagx/tessellator.h"
@@ -3393,6 +3394,33 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       align(cmd->state.gfx.index.buffer.range, 4);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+                          const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* If the range is empty, point at the zero page to elide robustness2
+    * bounds checks, matching hk_buffer_addr_range.
+    */
+   const struct hk_addr_range buffer =
+      (pInfo->addressRange.address == 0 || pInfo->addressRange.size == 0)
+         ? (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS, .range = 0}
+         : (struct hk_addr_range){.addr = pInfo->addressRange.address,
+                                  .range = pInfo->addressRange.size};
+
+   cmd->state.gfx.index = (struct hk_index_buffer_state){
+      .buffer = buffer,
+      .size =
+         agx_translate_index_size(vk_index_type_to_bytes(pInfo->indexType)),
+      .restart = vk_index_to_restart(pInfo->indexType),
+   };
+
+   /* TODO: check if necessary, blob does this */
+   cmd->state.gfx.index.buffer.range =
+      align(cmd->state.gfx.index.buffer.range, 4);
+}
+
 void
 hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
                           struct hk_addr_range addr_range)
@@ -3424,6 +3452,33 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
          hk_buffer_addr_range(buffer, pOffsets[i], size, true);
 
       hk_cmd_bind_vertex_buffer(cmd, idx, addr_range);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+                            uint32_t firstBinding, uint32_t bindingCount,
+                            const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   vk_cmd_set_vertex_binding_strides2(&cmd->vk, firstBinding, bindingCount,
+                                      pBindingInfos);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      const VkStridedDeviceAddressRangeKHR *range =
+         &pBindingInfos[i].addressRange;
+
+      /* Match hk_buffer_addr_range: empty bindings point at the zero page to
+       * elide robustness2 bounds checks.
+       */
+      const struct hk_addr_range addr_range =
+         (range->address == 0 || range->size == 0)
+            ? (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS, .range = 0}
+            : (struct hk_addr_range){.addr = range->address,
+                                     .range = range->size};
+
+      hk_cmd_bind_vertex_buffer(cmd, firstBinding + i, addr_range);
    }
 }
 
@@ -3773,6 +3828,14 @@ hk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                           drawCount, stride);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+                       const VkDrawIndirect2InfoKHR *pInfo)
+{
+   hk_draw_indirect_inner(commandBuffer, pInfo->addressRange.address,
+                          pInfo->drawCount, pInfo->addressRange.stride);
+}
+
 static void
 hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
                                uint32_t drawCount, uint32_t stride)
@@ -3816,20 +3879,26 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       commandBuffer, hk_buffer_address_ro(buffer, offset), drawCount, stride);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+                              const VkDrawIndirect2InfoKHR *pInfo)
+{
+   hk_draw_indexed_indirect_inner(commandBuffer, pInfo->addressRange.address,
+                                  pInfo->drawCount,
+                                  pInfo->addressRange.stride);
+}
+
 /*
  * To implement drawIndirectCount generically, we dispatch a compute kernel to
  * patch the indirect buffer and then we dispatch the predicated maxDrawCount
  * indirect draws.
  */
 static void
-hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                       VkDeviceSize offset, VkBuffer countBuffer,
-                       VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
+                       uint64_t count_addr, uint32_t maxDrawCount,
                        uint32_t stride, bool indexed)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
-   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
 
    perf_debug(cmd, "Draw indirect count");
 
@@ -3837,8 +3906,6 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 
    size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
    uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
-   uint64_t in = hk_buffer_address_ro(buffer, offset);
-   uint64_t count_addr = hk_buffer_address_ro(count_buffer, countBufferOffset);
 
    libagx_predicate_indirect(cmd, agx_1d(maxDrawCount),
                              AGX_BARRIER_ALL | AGX_PREGFX, patched, in,
@@ -3858,8 +3925,12 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                         VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
                         uint32_t stride)
 {
-   hk_draw_indirect_count(commandBuffer, _buffer, offset, countBuffer,
-                          countBufferOffset, maxDrawCount, stride, false);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+
+   hk_draw_indirect_count(commandBuffer, hk_buffer_address_ro(buffer, offset),
+                          hk_buffer_address_ro(count_buffer, countBufferOffset),
+                          maxDrawCount, stride, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3868,8 +3939,30 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                VkDeviceSize countBufferOffset,
                                uint32_t maxDrawCount, uint32_t stride)
 {
-   hk_draw_indirect_count(commandBuffer, _buffer, offset, countBuffer,
-                          countBufferOffset, maxDrawCount, stride, true);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+
+   hk_draw_indirect_count(commandBuffer, hk_buffer_address_ro(buffer, offset),
+                          hk_buffer_address_ro(count_buffer, countBufferOffset),
+                          maxDrawCount, stride, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                            const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   hk_draw_indirect_count(commandBuffer, pInfo->addressRange.address,
+                          pInfo->countAddressRange.address, pInfo->maxDrawCount,
+                          pInfo->addressRange.stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                                   const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   hk_draw_indirect_count(commandBuffer, pInfo->addressRange.address,
+                          pInfo->countAddressRange.address, pInfo->maxDrawCount,
+                          pInfo->addressRange.stride, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3878,6 +3971,15 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
                                VkBuffer counterBuffer,
                                VkDeviceSize counterBufferOffset,
                                uint32_t counterOffset, uint32_t vertexStride)
+{
+   UNREACHABLE("TODO");
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirectByteCount2EXT(
+   VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
+   uint32_t counterOffset, uint32_t vertexStride)
 {
    UNREACHABLE("TODO");
 }
@@ -3902,11 +4004,32 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    }
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindTransformFeedbackBuffers2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      uint32_t idx = firstBinding + i;
+      const VkDeviceAddressRangeKHR *range =
+         &pBindingInfos[i].addressRange;
+
+      /* Match hk_buffer_addr_range: empty bindings point at the zero page. */
+      gfx->xfb[idx] = (range->address == 0 || range->size == 0)
+                         ? (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS,
+                                                  .range = 0}
+                         : (struct hk_addr_range){.addr = range->address,
+                                                  .range = range->size};
+   }
+}
+
 static void
 hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-                 uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-                 const VkDeviceSize *pCounterBufferOffsets, bool begin)
-
+                 uint32_t counterBufferCount,
+                 const VkDeviceAddressRangeKHR *pCounterRanges, bool begin)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -3929,13 +4052,10 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    }
 
    for (unsigned i = 0; i < counterBufferCount; ++i) {
-      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+      if (pCounterRanges[i].address == 0)
          continue;
 
-      VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
-
-      uint64_t offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
-      uint64_t cb_addr = hk_buffer_address_rw(buffer, offset);
+      uint64_t cb_addr = pCounterRanges[i].address;
       uint32_t cmd_idx = firstCounterBuffer + i;
 
       if (begin) {
@@ -3966,8 +4086,26 @@ hk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                                 const VkBuffer *pCounterBuffers,
                                 const VkDeviceSize *pCounterBufferOffsets)
 {
+   STACK_ARRAY(VkDeviceAddressRangeKHR, ranges, counterBufferCount);
+
+   memset(ranges, 0, counterBufferCount * sizeof(*ranges));
+   for (uint32_t i = 0; i < counterBufferCount; ++i) {
+      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+         continue;
+
+      VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
+      uint64_t offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+
+      ranges[i] = (VkDeviceAddressRangeKHR){
+         .address = hk_buffer_address_rw(buffer, offset),
+         .size = 0,
+      };
+   }
+
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
-                    pCounterBuffers, pCounterBufferOffsets, true);
+                    ranges, true);
+
+   STACK_ARRAY_FINISH(ranges);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3977,14 +4115,80 @@ hk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                               const VkBuffer *pCounterBuffers,
                               const VkDeviceSize *pCounterBufferOffsets)
 {
+   STACK_ARRAY(VkDeviceAddressRangeKHR, ranges, counterBufferCount);
+
+   memset(ranges, 0, counterBufferCount * sizeof(*ranges));
+   for (uint32_t i = 0; i < counterBufferCount; ++i) {
+      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+         continue;
+
+      VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
+      uint64_t offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+
+      ranges[i] = (VkDeviceAddressRangeKHR){
+         .address = hk_buffer_address_rw(buffer, offset),
+         .size = 0,
+      };
+   }
+
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
-                    pCounterBuffers, pCounterBufferOffsets, false);
+                    ranges, false);
+
+   STACK_ARRAY_FINISH(ranges);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+   uint32_t counterBufferCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   STACK_ARRAY(VkDeviceAddressRangeKHR, ranges, counterBufferCount);
+
+   memset(ranges, 0, counterBufferCount * sizeof(*ranges));
+   if (pCounterInfos) {
+      for (uint32_t i = 0; i < counterBufferCount; ++i)
+         ranges[i] = pCounterInfos[i].addressRange;
+   }
+
+   hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
+                    ranges, true);
+
+   STACK_ARRAY_FINISH(ranges);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdEndTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+   uint32_t counterBufferCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   STACK_ARRAY(VkDeviceAddressRangeKHR, ranges, counterBufferCount);
+
+   memset(ranges, 0, counterBufferCount * sizeof(*ranges));
+   if (pCounterInfos) {
+      for (uint32_t i = 0; i < counterBufferCount; ++i)
+         ranges[i] = pCounterInfos[i].addressRange;
+   }
+
+   hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
+                    ranges, false);
+
+   STACK_ARRAY_FINISH(ranges);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginConditionalRenderingEXT(
    VkCommandBuffer commandBuffer,
    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+{
+   UNREACHABLE("stub");
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginConditionalRendering2EXT(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
 {
    UNREACHABLE("stub");
 }
