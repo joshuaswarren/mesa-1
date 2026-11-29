@@ -82,8 +82,8 @@ what a G15 admission would walk into.
 - coopmat / cooperative matrix: no predicate by that name exists in the
   Vulkan tree at this head — nothing to table.
 - hoist flags: `agx_nir_hoist_g17p_zs_writes` is a NIR pass, gated at
-  its call sites in `hk_cmd_draw.c` (@4137, @4332) and `hk_shader.c`
-  (@1315) — G17P-named lowering, not device-level predicates.
+  its only Vulkan-tree call sites in `hk_cmd_draw.c` (@4144, @4332) —
+  G17P-named lowering, not device-level predicates.
 
 ## Findings — what G15 would silently inherit
 
