@@ -7,6 +7,7 @@
 #include "asahi/compiler/agx_nir_texture.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/stack_array.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_pack.h"
@@ -724,13 +725,12 @@ get_image_copy_pipeline(struct vk_device *device, struct vk_meta_device *meta,
 }
 
 static void
-hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
-                              struct vk_meta_device *meta,
-                              const VkCopyImageToBufferInfo2 *pCopyBufferInfo)
+hk_meta_copy_image_to_memory(struct vk_command_buffer *cmd,
+                             struct vk_meta_device *meta,
+                             const VkCopyDeviceMemoryImageInfoKHR *info)
 {
-   VK_FROM_HANDLE(vk_image, image, pCopyBufferInfo->srcImage);
-   VK_FROM_HANDLE(vk_image, src_image, pCopyBufferInfo->srcImage);
-   VK_FROM_HANDLE(hk_buffer, buffer, pCopyBufferInfo->dstBuffer);
+   VK_FROM_HANDLE(vk_image, image, info->image);
+   VK_FROM_HANDLE(vk_image, src_image, info->image);
 
    struct vk_device *device = cmd->base.device;
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
@@ -748,8 +748,8 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
    bool per_layer =
       util_format_is_compressed(hk_format_to_pipe_format(image->format));
 
-   for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
-      const VkBufferImageCopy2 *region = &pCopyBufferInfo->pRegions[i];
+   for (unsigned i = 0; i < info->regionCount; ++i) {
+      const VkDeviceMemoryImageCopyKHR *region = &info->pRegions[i];
 
       unsigned layers = MAX2(region->imageExtent.depth,
                              vk_image_subresource_layer_count(
@@ -768,13 +768,13 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
          enum pipe_format p_format = hk_format_to_pipe_format(image->format);
 
          unsigned row_extent = util_format_get_nblocksx(
-                                  p_format, MAX2(region->bufferRowLength,
+                                  p_format, MAX2(region->addressRowLength,
                                                  region->imageExtent.width)) *
                                blocksize_B;
          unsigned slice_extent =
             util_format_get_nblocksy(
                p_format,
-               MAX2(region->bufferImageHeight, region->imageExtent.height)) *
+               MAX2(region->addressImageHeight, region->imageExtent.height)) *
             row_extent;
          unsigned layer_extent =
             util_format_get_nblocksz(p_format, region->imageExtent.depth) *
@@ -808,7 +808,7 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
             .pNext = &src_view_usage,
-            .image = pCopyBufferInfo->srcImage,
+            .image = info->image,
             .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
             .format = canonical,
             .subresourceRange =
@@ -832,7 +832,7 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
          }
 
          VkDescriptorImageInfo src_info = {
-            .imageLayout = pCopyBufferInfo->srcImageLayout,
+            .imageLayout = region->imageLayout,
             .imageView = src_view,
          };
 
@@ -864,7 +864,7 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
             hk_format_to_pipe_format(src_image->format);
 
          struct vk_meta_push_data push = {
-            .buffer = hk_buffer_address_rw(buffer, region->bufferOffset),
+            .buffer = region->addressRange.address,
             .row_extent = row_extent,
             .slice_or_layer_extent = is_3d ? slice_extent : layer_extent,
 
@@ -930,12 +930,11 @@ hk_meta_dispatch_to_image(struct vk_command_buffer *cmd,
 }
 
 static void
-hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
-                              struct vk_meta_device *meta,
-                              const struct VkCopyBufferToImageInfo2 *info)
+hk_meta_copy_memory_to_image(struct vk_command_buffer *cmd,
+                             struct vk_meta_device *meta,
+                             const VkCopyDeviceMemoryImageInfoKHR *info)
 {
-   VK_FROM_HANDLE(vk_image, image, info->dstImage);
-   VK_FROM_HANDLE(hk_buffer, buffer, info->srcBuffer);
+   VK_FROM_HANDLE(vk_image, image, info->image);
 
    struct vk_device *device = cmd->base.device;
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
@@ -952,7 +951,7 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
       util_format_is_compressed(hk_format_to_pipe_format(image->format));
 
    for (unsigned r = 0; r < info->regionCount; ++r) {
-      const VkBufferImageCopy2 *region = &info->pRegions[r];
+      const VkDeviceMemoryImageCopyKHR *region = &info->pRegions[r];
 
       unsigned layers = MAX2(
          region->imageExtent.depth,
@@ -990,13 +989,13 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
          }
 
          unsigned row_extent = util_format_get_nblocksx(
-                                  p_format, MAX2(region->bufferRowLength,
+                                  p_format, MAX2(region->addressRowLength,
                                                  region->imageExtent.width)) *
                                blocksize_B;
          unsigned slice_extent =
             util_format_get_nblocksy(
                p_format,
-               MAX2(region->bufferImageHeight, region->imageExtent.height)) *
+               MAX2(region->addressImageHeight, region->imageExtent.height)) *
             row_extent;
          unsigned layer_extent =
             util_format_get_nblocksz(p_format, region->imageExtent.depth) *
@@ -1011,7 +1010,7 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
             .pNext = &dst_view_usage,
-            .image = info->dstImage,
+            .image = info->image,
             .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
             .format = canonical,
             .subresourceRange =
@@ -1036,7 +1035,7 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
 
          const VkDescriptorImageInfo dst_info = {
             .imageView = dst_view,
-            .imageLayout = info->dstImageLayout,
+            .imageLayout = region->imageLayout,
          };
 
          VkWriteDescriptorSet desc_write = {
@@ -1064,7 +1063,7 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
                                VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
          struct vk_meta_push_data push = {
-            .buffer = hk_buffer_address_ro(buffer, region->bufferOffset),
+            .buffer = region->addressRange.address,
             .row_extent = row_extent,
             .slice_or_layer_extent = is_3d ? slice_extent : layer_extent,
          };
@@ -1398,6 +1397,19 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    }
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (unsigned i = 0; i < pCopyMemoryInfo->regionCount; i++) {
+      const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[i];
+      hk_cmd_copy(cmd, region->dstRange.address, region->srcRange.address,
+                  region->dstRange.size);
+   }
+}
+
 static bool
 hk_copy_requires_gfx(struct hk_image *img)
 {
@@ -1432,8 +1444,45 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
       vk_meta_copy_buffer_to_image(&cmd->vk, &dev->meta, pCopyBufferToImageInfo,
                                    &dst_props, bind_point);
    } else {
-      hk_meta_copy_buffer_to_image2(&cmd->vk, &dev->meta,
-                                    pCopyBufferToImageInfo);
+      STACK_ARRAY(VkDeviceMemoryImageCopyKHR, regions,
+                  pCopyBufferToImageInfo->regionCount);
+
+      VkCopyDeviceMemoryImageInfoKHR info = vk_upgrade_copy_buffer_to_image2(
+         pCopyBufferToImageInfo, regions);
+
+      hk_meta_copy_memory_to_image(&cmd->vk, &dev->meta, &info);
+
+      STACK_ARRAY_FINISH(regions);
+   }
+
+   hk_meta_end(cmd, &save, bind_point);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryToImageKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryToImageInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_image, dst_image, pCopyMemoryToImageInfo->image);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   bool gfx = hk_copy_requires_gfx(dst_image);
+   VkPipelineBindPoint bind_point = hk_bind_point(gfx);
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, bind_point);
+
+   if (gfx) {
+      struct vk_meta_copy_image_properties dst_props =
+         hk_meta_copy_get_image_properties(dst_image);
+
+      vk_meta_copy_memory_to_image(&cmd->vk, &dev->meta,
+                                   pCopyMemoryToImageInfo, &dst_props,
+                                   bind_point);
+   } else {
+      hk_meta_copy_memory_to_image(&cmd->vk, &dev->meta,
+                                   pCopyMemoryToImageInfo);
    }
 
    hk_meta_end(cmd, &save, bind_point);
@@ -1446,9 +1495,31 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   STACK_ARRAY(VkDeviceMemoryImageCopyKHR, regions,
+               pCopyImageToBufferInfo->regionCount);
+
+   VkCopyDeviceMemoryImageInfoKHR info =
+      vk_upgrade_copy_image_to_buffer2(pCopyImageToBufferInfo, regions);
+
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-   hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta, pCopyImageToBufferInfo);
+   hk_meta_copy_image_to_memory(&cmd->vk, &dev->meta, &info);
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   STACK_ARRAY_FINISH(regions);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyImageToMemoryKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyDeviceMemoryImageInfoKHR *pCopyImageToMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_meta_copy_image_to_memory(&cmd->vk, &dev->meta, pCopyImageToMemoryInfo);
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
@@ -1502,6 +1573,24 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkDeviceAddressRangeKHR *pDstRange,
+                    VkAddressCommandFlagsKHR dstFlags, uint32_t data)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   uint64_t addr = pDstRange->address;
+   uint64_t range = pDstRange->size;
+
+   if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
+      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), AGX_BARRIER_ALL,
+                        addr, 0, data, data, data, data);
+   } else {
+      libagx_fill(cmd, agx_1d(range / 4), AGX_BARRIER_ALL, addr, data);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                    VkDeviceSize dstOffset, VkDeviceSize dstRange,
                    const void *pData)
@@ -1514,6 +1603,18 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    hk_cmd_copy(cmd,
                vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
                hk_pool_upload(cmd, pData, range, 4), range);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
+                      const VkDeviceAddressRangeKHR *pDstRange,
+                      VkAddressCommandFlagsKHR dstFlags,
+                      VkDeviceSize dataSize, const void *pData)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   hk_cmd_copy(cmd, pDstRange->address,
+               hk_pool_upload(cmd, pData, dataSize, 4), dataSize);
 }
 
 VKAPI_ATTR void VKAPI_CALL
