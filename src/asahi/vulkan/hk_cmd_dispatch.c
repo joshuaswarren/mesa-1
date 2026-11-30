@@ -1884,11 +1884,18 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * (G18_RECOVERY_PB restart loop -> G18_APP_JOB_FAILED EIO), while
        * small grids survive any batch. Raise the default only after that
        * stall is root-caused. */
+      /* Default raised 8 -> 64 (w7Y R1, 2026-11-30): DEC-13 root-caused the
+       * per-stream cost — the kernel executes each CDM stream
+       * synchronously under two stacked fsleep polls (~3.5 ms/stream,
+       * receipts/2026-11-27-w8G-m6-2b-decode-breakdown.md §3.1). At 586
+       * dispatches/tok batch 8 seals 75 streams = ~261 ms/tok of submit
+       * wall (87%); batch 64 -> 11 streams. Upstream 84f0b8966e635 made
+       * the same raise for HK_G18_BATCH_LAUNCHES. The env override stays. */
       /* Clamped to 1400 so the stream stays under the kernel's 64 KiB
        * g18_compute_stream_max even with an oversized user value
        * (w7Q PR-10 smaller finding). */
       const uint32_t batch_limit =
-         MIN2(debug_get_num_option("HK_G18_BATCH", 8), 1400);
+         MIN2(debug_get_num_option("HK_G18_BATCH", 64), 1400);
       /* rel31 (w7C's plan rule + w7P's validator semantics): the kernel
        * sizes the stream's compute plan (pool/SMA/counters) from these
        * resource words alone, and last-wins under-sizes a stream whose
