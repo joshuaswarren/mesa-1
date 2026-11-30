@@ -1938,22 +1938,22 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          MAX2(cs->g18_compute_resources.constant_staging_16,
               s->b.info.has_preamble ? s->b.info.agx3_preamble_staging_halfs
                                      : 0);
-      /* Knowledge flag bits (0 main-staging-known, 2 preamble-staging-
-       * known) merge stream-wide AND: a running-max field is only as
-       * known as its least-known launch. Presence bit1 (constant program
-       * present) merges OR: one preamble-bearing launch means the stream
-       * has one. Scratch, spectpr and the constant_* words are declared
-       * even though the gate refuses those shaders on G18G: they stay
-       * zero either way, and a later gate change must not silently
+      /* Knowledge bit0 (main staging known) merges stream-wide AND: a
+       * running-max field is only as known as its least-known launch.
+       * Presence bit1 (constant program present) merges OR: one preamble-
+       * bearing launch means the stream has one. Bit2 (constant staging
+       * known) stays 0: it is only meaningful under bit1, the gate
+       * refuses preamble shaders on G18G today, and a preamble stream
+       * would conservatively declare its staging unknown — measured:
+       * flags bit2 set without bit1 is admission-rejected EINVAL.
+       * Scratch, spectpr and the constant_* words are declared even
+       * though the gate refuses those shaders on G18G: they stay zero
+       * either way, and a later gate change must not silently
        * under-declare the plan again. */
-      const uint32_t known_bits =
-         (s->b.info.agx3_staging_known ? 1u : 0u) |
-         (!s->b.info.has_preamble || s->b.info.agx3_preamble_staging_known
-             ? 4u : 0u);
       const uint32_t prev_f =
-         cs->stats.cmds == 0 ? 5u : cs->g18_compute_resources.flags;
+         cs->stats.cmds == 0 ? 1u : cs->g18_compute_resources.flags;
       const uint32_t res_flags =
-         (prev_f & known_bits) |
+         (prev_f & (s->b.info.agx3_staging_known ? 1u : 0u)) |
          ((prev_f | (s->b.info.has_preamble ? 2u : 0u)) & 2u);
       if (prod >= prev_prod || cs->stats.cmds == 0) {
          cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
