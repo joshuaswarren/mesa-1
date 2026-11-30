@@ -1910,16 +1910,29 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint32_t stride =
          MAX2(cs->g18_compute_resources.imageblock_stride,
               s->b.info.imageblock_stride);
+      /* staging_16 is a running max, so flag bit0 ("main staging known")
+       * must be a stream-wide AND: one launch with unknown staging makes
+       * the max unreliable for the whole stream. Scratch, spectpr and
+       * local_bytes are declared even though the gate refuses the first
+       * two on G18G: the fields are zeroed either way, and a later gate
+       * change must not silently under-declare the plan again. */
+      const uint32_t res_flags =
+         (cs->stats.cmds == 0 ? 1u : cs->g18_compute_resources.flags & 1u) &
+         (s->b.info.agx3_staging_known ? 1u : 0u);
       if (prod >= prev_prod || cs->stats.cmds == 0) {
          cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
             .version = 1,
-            .flags = 1,
+            .flags = res_flags,
             .registers_16 = regs,
+            .scratch_bytes = s->b.info.scratch_size,
+            .spectpr_scratch_bytes = s->b.info.agx3_spectpr_scratch_size,
             .staging_16 = staging,
+            .local_bytes = threadgroup_bytes,
             .imageblock_stride = stride,
             .local_size = {local_size.x, local_size.y, local_size.z},
          };
       } else {
+         cs->g18_compute_resources.flags = res_flags;
          cs->g18_compute_resources.registers_16 = regs;
          cs->g18_compute_resources.staging_16 = staging;
          cs->g18_compute_resources.imageblock_stride = stride;
