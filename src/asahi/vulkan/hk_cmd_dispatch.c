@@ -1894,9 +1894,13 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * resource words alone, and last-wins under-sizes a stream whose
        * big launches precede a small last launch (job 131: 1024-thread
        * launches + the small helper last = small plan = stall). Every
-       * scalar field takes the running max; local dims and local_bytes
-       * come from the launch with the LARGEST x*y*z product (a per-axis
-       * max can exceed the validator's 1024-thread bound, w7P check c). */
+       * scalar field takes the running max; local dims come from the
+       * launch with the LARGEST x*y*z product (a per-axis max can exceed
+       * the validator's 1024-thread bound, w7P check c). The footprints
+       * (scratch, spectpr, local_bytes) are per-shader declarations
+       * independent of the product, so they take the running max too:
+       * a 1024-prod launch declaring 4 KiB followed by a 256-prod launch
+       * declaring 32 KiB still plans for 32 KiB (w92 CHANGES fix). */
       const uint32_t prod =
          local_size.x * local_size.y * local_size.z;
       const uint32_t prev_prod = cs->g18_compute_resources.local_size[0] *
@@ -1910,6 +1914,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint32_t stride =
          MAX2(cs->g18_compute_resources.imageblock_stride,
               s->b.info.imageblock_stride);
+      const uint32_t scratch =
+         MAX2(cs->g18_compute_resources.scratch_bytes,
+              s->b.info.scratch_size);
+      const uint32_t spectpr =
+         MAX2(cs->g18_compute_resources.spectpr_scratch_bytes,
+              s->b.info.agx3_spectpr_scratch_size);
+      const uint32_t local_b =
+         MAX2(cs->g18_compute_resources.local_bytes, threadgroup_bytes);
       /* staging_16 is a running max, so flag bit0 ("main staging known")
        * must be a stream-wide AND: one launch with unknown staging makes
        * the max unreliable for the whole stream. Scratch, spectpr and
@@ -1924,17 +1936,20 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .version = 1,
             .flags = res_flags,
             .registers_16 = regs,
-            .scratch_bytes = s->b.info.scratch_size,
-            .spectpr_scratch_bytes = s->b.info.agx3_spectpr_scratch_size,
+            .scratch_bytes = scratch,
+            .spectpr_scratch_bytes = spectpr,
             .staging_16 = staging,
-            .local_bytes = threadgroup_bytes,
+            .local_bytes = local_b,
             .imageblock_stride = stride,
             .local_size = {local_size.x, local_size.y, local_size.z},
          };
       } else {
          cs->g18_compute_resources.flags = res_flags;
          cs->g18_compute_resources.registers_16 = regs;
+         cs->g18_compute_resources.scratch_bytes = scratch;
+         cs->g18_compute_resources.spectpr_scratch_bytes = spectpr;
          cs->g18_compute_resources.staging_16 = staging;
+         cs->g18_compute_resources.local_bytes = local_b;
          cs->g18_compute_resources.imageblock_stride = stride;
       }
       /* Launch-count cap only (the rel30 code cap is retired: the gate
