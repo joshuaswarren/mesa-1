@@ -48,7 +48,8 @@ get_binding_layout(uint32_t set, uint32_t binding,
 
    const struct hk_descriptor_set_layout *set_layout = ctx->set_layouts[set];
 
-   assert(binding < set_layout->binding_count);
+   if (binding >= set_layout->binding_count)
+      return &missing;
    return &set_layout->binding[binding];
 }
 
