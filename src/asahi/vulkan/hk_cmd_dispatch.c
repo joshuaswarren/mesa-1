@@ -1705,25 +1705,6 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 
-/* Counts this command buffer uploaded are still mapped. An application
- * buffer is not. Returns NULL when the address is outside the main pool. */
-static const uint32_t *
-hk_g18_pool_u32(struct hk_cmd_buffer *cmd, uint64_t gpu, uint32_t bytes)
-{
-   if (!gpu || !bytes)
-      return NULL;
-   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
-      if (!bo->map || !bo->bo || !bo->bo->va)
-         continue;
-      const uint64_t start = bo->bo->va->addr;
-      const uint64_t size = bo->bo->size;
-      if (gpu < start || gpu - start >= size || bytes > size - (gpu - start))
-         continue;
-      return (const uint32_t *)((uint8_t *)bo->map + (gpu - start));
-   }
-   return NULL;
-}
-
 void
 hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -1732,24 +1713,15 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
-   /* Route (b): an indirect launch whose counts this command buffer uploaded
-    * takes the direct encoder the 4B decode already uses. A zero count is a
-    * no-op. An address outside the pool is skipped, not a command-buffer
-    * error: failing the buffer is what killed the 2B decode. */
-   if (g18 && agx_is_indirect(grid)) {
-      const uint32_t *counts = hk_g18_pool_u32(cmd, grid.ptr, 12);
-      if (!counts) {
-         mesa_loge("AGX3 native compute: indirect launch outside the command pool, skipped");
-         return;
-      }
-      if (!counts[0] || !counts[1] || !counts[2])
-         return;
-      grid = agx_3d(counts[0], counts[1], counts[2]);
-   }
+   /* A G18 indirect grid holds workgroup counts the GPU writes. The groups
+    * record reads that address itself and carries the local size, so no CPU
+    * read of the counts is possible or needed. */
+   const bool g18_groups =
+      g18 && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL && grid.ptr;
    if ((!g18 && dev->dev.chip != AGX_CHIP_G17G) || cs->type != HK_CS_CDM ||
        !hk_g17p_compute_shader_supported(s, linked) ||
        s->info.stage != MESA_SHADER_COMPUTE ||
-       (!g18 && agx_is_indirect(grid)) ||
+       (!g18_groups && agx_is_indirect(grid)) ||
       (!g18 && s->b.info.local_size) || s->b.info.uses_ray_traversal ||
        (g18 && (s->b.info.scratch_size || linked->b.scratch_size ||
                 s->b.info.agx3_spectpr_scratch_size ||
@@ -1762,7 +1734,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (!grid.count[0] || !grid.count[1] || !grid.count[2])
+   if (!g18_groups &&
+       (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
 
    struct hk_descriptor_state *descriptors = &cmd->state.cs.descriptors;
@@ -1901,7 +1874,12 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * The flags=5 chaining is grounded on hardware (rel24b+), unlike the
     * standalone flush word in hk_cdm_cache_flush, whose only grounded G18G
     * encoding is the flag-free tail. */
-   if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink)) {
+   const uint32_t local[3] = {local_size.x, local_size.y, local_size.z};
+   const bool recorded = g18_groups
+      ? agx3_g17g_native_indirect_groups_compute_launch_append(
+           &launch, grid.ptr, local, 5, &sink)
+      : agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink);
+   if (!recorded) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
