@@ -11,6 +11,12 @@ permissions:
 
 jobs:
   macOS-CI:
+    # joshuaswarren/mesa-1 is private with a 0-dollar Actions budget: hosted macOS
+    # runners never start there, so these jobs queued forever and hung every verdict
+    # on compiled-code PRs (PR 52 waited 2.5 h; D1's 30-day baseline counted 78
+    # cancelled macos-11 runs). Run them only on another owner's repo, where hosted
+    # macOS minutes or a self-hosted macOS runner may exist.
+    if: github.repository_owner != 'joshuaswarren'
     strategy:
       matrix:
         glx_option: ['dri', 'xlib']
@@ -18,7 +24,7 @@ jobs:
     timeout-minutes: 120
     env:
       GALLIUM_DUMP_CPU: true
-      MESON_EXEC: /Users/runner/Library/Python/3.11/bin/meson
+      MESON_EXEC: $HOME/Library/Python/3.11/bin/meson
     steps:
     - name: Checkout
       uses: actions/checkout@v3
