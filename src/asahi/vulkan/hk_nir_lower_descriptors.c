@@ -33,17 +33,16 @@ static const struct hk_descriptor_set_binding_layout *
 get_binding_layout(uint32_t set, uint32_t binding,
                    const struct lower_descriptors_ctx *ctx)
 {
-   assert(set < HK_MAX_SETS);
    /* Precompile compiles shaders before the pipeline layout is known (or with
     * an empty layout for invalid input). A shader may reference a set the
-    * layout does not declare; dereferencing the missing layout segfaulted.
-    * Lower against a placeholder instead so compilation fails gracefully
-    * rather than crashing the driver (r103).
+    * layout does not declare, or a set index past HK_MAX_SETS; dereferencing
+    * either segfaulted. Lower against a placeholder instead so compilation
+    * fails gracefully rather than crashing the driver (r103).
     */
    static const struct hk_descriptor_set_binding_layout missing = {
       .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
    };
-   if (ctx->set_layouts[set] == NULL)
+   if (set >= HK_MAX_SETS || ctx->set_layouts[set] == NULL)
       return &missing;
 
    const struct hk_descriptor_set_layout *set_layout = ctx->set_layouts[set];
