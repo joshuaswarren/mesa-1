@@ -1878,12 +1878,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * g18_compute_stream_max (64 KiB with the G18 admission patch); at
        * the cap the stream terminates and seals, and the next dispatch
        * rotates to a fresh stream (dispatch_grid's g18_dispatch_sealed
-       * check). The default 8 is the validated ceiling for real-model
-       * graphs: larger flat grids stall the firmware's multi-launch
-       * completion accounting above 9 launches per stream
-       * (G18_RECOVERY_PB restart loop -> G18_APP_JOB_FAILED EIO), while
-       * small grids survive any batch. Raise the default only after that
-       * stall is root-caused. */
+       * check). */
       /* Default raised 8 -> 64 (w7Y R1, 2026-11-30): DEC-13 root-caused the
        * per-stream cost — the kernel executes each CDM stream
        * synchronously under two stacked fsleep polls (~3.5 ms/stream,
