@@ -641,12 +641,9 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * operands can (agx_lower_uniform_sources
        * copies back any placement the native form cannot encode). */
       if (def->src[0].size == AGX_SIZE_64 &&
-          !(I->op == AGX_OPCODE_DEVICE_LOAD && s == 0 &&
-            agx_g18g_uniform_device_base_ok(ctx)) &&
-          !(I->op == AGX_OPCODE_DEVICE_STORE && s == 1 &&
-            agx_g18g_uniform_device_base_ok(ctx)) &&
-          !(I->op == AGX_OPCODE_ATOMIC && s == 1 &&
-            agx_g18g_uniform_device_base_ok(ctx)) &&
+          !(I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) &&
+          !(I->op == AGX_OPCODE_DEVICE_STORE && s == 1) &&
+          !(I->op == AGX_OPCODE_ATOMIC && s == 1) &&
           !(I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4) &&
             ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             def->src[0].type == AGX_INDEX_UNIFORM))
