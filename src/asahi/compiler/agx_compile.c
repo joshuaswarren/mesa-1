@@ -927,6 +927,8 @@ agx_emit_block_image_store(agx_builder *b, nir_intrinsic_instr *instr)
    if (format == AGX_FORMAT_F16)
       format = AGX_FORMAT_I16;
 
+   b->shader->out->writes_images = true;
+
    return agx_block_image_store(b, base, index, offset, coords, format, dim,
                                 explicit);
 }
@@ -1293,6 +1295,7 @@ agx_emit_image_store(agx_builder *b, nir_intrinsic_instr *instr)
 
    /* Image stores act like tilebuffer stores when used for tib spilling */
    b->shader->out->tag_write_disable = false;
+   b->shader->out->writes_images = true;
 
    return agx_image_write(b, data, coords, lod, base, index, dim,
                           nir_is_coherent(instr));

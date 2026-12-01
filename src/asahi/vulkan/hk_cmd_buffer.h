@@ -844,15 +844,19 @@ void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
 void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
 
 /* True when the launched program exchanges data only through buffer memory:
- * no texture/sampler state, sampler heap, or txf use. Decided per launch
- * from the launched program's own info, so driver-internal launches get
- * classified by their own program rather than by a bound shader.
+ * no texture/sampler state, sampler heap, txf use, or PBE image writes.
+ * Image stores go through the PBE descriptor path, which pushes none of the
+ * texture/sampler fields - without the writes_images exclusion an
+ * image-store-only shader would be classified SSBO-only and get the minimal
+ * barrier whose maintenance bits were dropped. Decided per launch from the
+ * launched program's own info, so driver-internal launches get classified
+ * by their own program rather than by a bound shader.
  */
 static inline bool
 hk_info_ssbo_only(const struct agx_shader_info *info)
 {
    return info->texture_state_count == 0 && info->sampler_state_count == 0 &&
-          !info->uses_sampler_heap && !info->uses_txf;
+          !info->uses_sampler_heap && !info->uses_txf && !info->writes_images;
 }
 
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
