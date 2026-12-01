@@ -509,8 +509,8 @@ lookup_ycbcr_conversion(const void *_state, uint32_t set, uint32_t binding,
                         uint32_t array_index)
 {
    const struct lower_ycbcr_state *state = _state;
-   assert(set < state->set_layout_count);
-   assert(state->set_layouts[set] != NULL);
+   if (set >= state->set_layout_count || state->set_layouts[set] == NULL)
+      return NULL;
    const struct hk_descriptor_set_layout *set_layout =
       vk_to_hk_descriptor_set_layout(state->set_layouts[set]);
    assert(binding < set_layout->binding_count);
