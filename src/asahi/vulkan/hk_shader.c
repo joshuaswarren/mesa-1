@@ -513,7 +513,8 @@ lookup_ycbcr_conversion(const void *_state, uint32_t set, uint32_t binding,
       return NULL;
    const struct hk_descriptor_set_layout *set_layout =
       vk_to_hk_descriptor_set_layout(state->set_layouts[set]);
-   assert(binding < set_layout->binding_count);
+   if (binding >= set_layout->binding_count)
+      return NULL;
 
    const struct hk_descriptor_set_binding_layout *bind_layout =
       &set_layout->binding[binding];
