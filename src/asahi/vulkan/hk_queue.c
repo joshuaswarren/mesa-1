@@ -1212,7 +1212,18 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                cmd.prior_vdm = cs->sync.prior[HK_SYNC_VDM];
                cmd.prior_cdm = cs->sync.prior[HK_SYNC_CDM];
             }
-            if (dev->dev.chip == AGX_CHIP_G18G) {
+            /* G18 kernels that carry the versioned resource-suffix UAPI
+             * consume the extended compute command; older aurora kernels
+             * run the padded_payload(64) admission check on the plain
+             * 64-byte legacy command and reject any nonzero tail as
+             * PayloadTail (EINVAL at admission, measured on the
+             * 7.1.12-aurora-m6usb boot: 3x admission-rejected where the
+             * legacy command submits clean). HK_G18_RESOURCES=0 emits the
+             * plain legacy command so async queues work on those kernels. */
+            const bool g18_resources =
+               (!getenv("HK_G18_RESOURCES") ||
+                strcmp(getenv("HK_G18_RESOURCES"), "0") != 0);
+            if (dev->dev.chip == AGX_CHIP_G18G && g18_resources) {
                /* G18 kernels consume the versioned resource suffix on
                 * every compute command (agx_batch.c's extended payload).
                 * The G18 kernel never advertises
