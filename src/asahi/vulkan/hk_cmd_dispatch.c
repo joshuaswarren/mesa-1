@@ -15,6 +15,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_sampler_index.h"
 #include "hk_g17p_patch.h"
+#include "hk_g18_resources.h"
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -1878,18 +1879,10 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * g18_compute_stream_max (64 KiB with the G18 admission patch); at
        * the cap the stream terminates and seals, and the next dispatch
        * rotates to a fresh stream (dispatch_grid's g18_dispatch_sealed
-       * check). The default 8 is the validated ceiling for real-model
-       * graphs: larger flat grids stall the firmware's multi-launch
-       * completion accounting above 9 launches per stream
-       * (G18_RECOVERY_PB restart loop -> G18_APP_JOB_FAILED EIO), while
-       * small grids survive any batch. rel31's running-max
-       * g18_compute_resources merge removed the mis-sized plan that
-       * stalled those streams, so the cap is now a stream-byte bound,
-       * not a launch-count one: real-model decode (400+ launches per
-       * token, grids to 65536, llama.cpp Vulkan) runs streams of
-       * hundreds of launches with correct output, and each 8-launch
-       * stream boundary costs ~3.5 ms of firmware job setup, which
-       * dominated decode (~332 ms per token at 8). */
+       * check). Each 8-launch stream boundary costs ~3.5 ms of firmware
+       * job setup, which dominated llama.cpp decode (~332 ms per token at
+       * 8). Every launch merges its resource words into the stream's
+       * (hk_g18_resources.h). */
       /* Default 512: captures the full batching win while staying well
        * under the kernel's 64 KiB g18_compute_stream_max (~600-1000
        * launches depending on record size). Clamped to 1400 so an
@@ -1897,41 +1890,16 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * (w7Q PR-10 smaller finding). */
       const uint32_t batch_limit =
          MIN2(debug_get_num_option("HK_G18_BATCH", 512), 1400);
-      /* rel31 (w7C's plan rule + w7P's validator semantics): the kernel
-       * sizes the stream's compute plan (pool/SMA/counters) from these
-       * resource words alone, and last-wins under-sizes a stream whose
-       * big launches precede a small last launch (job 131: 1024-thread
-       * launches + the small helper last = small plan = stall). Every
-       * scalar field takes the running max; local dims and local_bytes
-       * come from the launch with the LARGEST x*y*z product (a per-axis
-       * max can exceed the validator's 1024-thread bound, w7P check c). */
-      const uint32_t prod =
-         local_size.x * local_size.y * local_size.z;
-      const uint32_t prev_prod = cs->g18_compute_resources.local_size[0] *
-                                 cs->g18_compute_resources.local_size[1] *
-                                 cs->g18_compute_resources.local_size[2];
-      const uint32_t regs = MAX2(cs->g18_compute_resources.registers_16,
-                                 linked->b.nr_gprs);
-      const uint32_t staging =
-         MAX2(cs->g18_compute_resources.staging_16,
-              s->b.info.agx3_staging_halfs);
-      const uint32_t stride =
-         MAX2(cs->g18_compute_resources.imageblock_stride,
-              s->b.info.imageblock_stride);
-      if (prod >= prev_prod || cs->stats.cmds == 0) {
-         cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
-            .version = 1,
-            .flags = 1,
-            .registers_16 = regs,
-            .staging_16 = staging,
-            .imageblock_stride = stride,
-            .local_size = {local_size.x, local_size.y, local_size.z},
-         };
-      } else {
-         cs->g18_compute_resources.registers_16 = regs;
-         cs->g18_compute_resources.staging_16 = staging;
-         cs->g18_compute_resources.imageblock_stride = stride;
-      }
+      const struct drm_asahi_g18_compute_resources launch_resources = {
+         .version = 1,
+         .flags = 1,
+         .registers_16 = linked->b.nr_gprs,
+         .staging_16 = s->b.info.agx3_staging_halfs,
+         .imageblock_stride = s->b.info.imageblock_stride,
+         .local_size = {local_size.x, local_size.y, local_size.z},
+      };
+      hk_g18_merge_compute_resources(&cs->g18_compute_resources,
+                                     &launch_resources, cs->stats.cmds == 0);
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary). */
       if (cs->stats.cmds + 1 >= batch_limit) {
