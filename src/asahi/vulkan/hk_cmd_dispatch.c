@@ -1882,13 +1882,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * graphs: larger flat grids stall the firmware's multi-launch
        * completion accounting above 9 launches per stream
        * (G18_RECOVERY_PB restart loop -> G18_APP_JOB_FAILED EIO), while
-       * small grids survive any batch. Raise the default only after that
-       * stall is root-caused. */
-      /* Clamped to 1400 so the stream stays under the kernel's 64 KiB
-       * g18_compute_stream_max even with an oversized user value
+       * small grids survive any batch. rel31's running-max
+       * g18_compute_resources merge removed the mis-sized plan that
+       * stalled those streams, so the cap is now a stream-byte bound,
+       * not a launch-count one: real-model decode (400+ launches per
+       * token, grids to 65536, llama.cpp Vulkan) runs streams of
+       * hundreds of launches with correct output, and each 8-launch
+       * stream boundary costs ~3.5 ms of firmware job setup, which
+       * dominated decode (~332 ms per token at 8). */
+      /* Default 512: captures the full batching win while staying well
+       * under the kernel's 64 KiB g18_compute_stream_max (~600-1000
+       * launches depending on record size). Clamped to 1400 so an
+       * oversized user value cannot exceed it either
        * (w7Q PR-10 smaller finding). */
       const uint32_t batch_limit =
-         MIN2(debug_get_num_option("HK_G18_BATCH", 8), 1400);
+         MIN2(debug_get_num_option("HK_G18_BATCH", 512), 1400);
       /* rel31 (w7C's plan rule + w7P's validator semantics): the kernel
        * sizes the stream's compute plan (pool/SMA/counters) from these
        * resource words alone, and last-wins under-sizes a stream whose
