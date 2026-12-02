@@ -607,3 +607,13 @@ if with_tests
     protocol : 'gtest',
   )
 endif
+
+# R75: the AGX3 packer fuzzer (host-side, no GPU needed).
+executable(
+  'agx3_fuzz',
+  files('test/fuzz-agx3-pack.cpp'),
+  c_args : [c_msvc_compat_args, no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  dependencies: [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h, idep_mesautil],
+  link_with : [libasahi_compiler],
+)
