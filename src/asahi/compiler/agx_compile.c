@@ -8192,6 +8192,39 @@ agx_nir_lower_imul64_instr(nir_builder *b, nir_instr *instr, void *_)
 }
 
 static bool
+agx_nir_lower_i16_select_filter(const nir_instr *instr, const void *_)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return alu->op == nir_op_select && alu->def.bit_size == 16;
+}
+
+static nir_def *
+agx_nir_lower_i16_select_instr(nir_builder *b, nir_instr *instr, void *_)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+   /* Widen the two data sources to words, select there, and truncate back.
+    * The AGX3C packer refuses icmpsel writing a 16-bit register half, while
+    * the native G18G iseli32 form admits 16-bit comparands selecting a full
+    * word - which is exactly what the widened select lowers to. */
+   nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *y = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 2));
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 0);
+   return nir_u2u16(b, nir_select(b, c, x, y));
+}
+
+static bool
+agx_nir_lower_i16_select(nir_shader *nir)
+{
+   return nir_shader_lower_instructions(
+      nir, agx_nir_lower_i16_select_filter, agx_nir_lower_i16_select_instr,
+      NULL);
+}
+
+static bool
 agx_nir_lower_imul64(nir_shader *nir)
 {
    return nir_shader_lower_instructions(
@@ -8510,7 +8543,7 @@ agx_nir_lower_g18_subgroups(nir_shader *nir)
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool state_store_encoding,
-                 bool discard_word, bool g18_scans,
+                 bool discard_word, bool g18_scans, bool agx3c,
                  uint16_t *preamble_size, uint8_t *ts_count, uint8_t *ss_count,
                  const struct agx_shader_key *dma_key,
                  struct agx_shader_info *dma_info)
@@ -8733,6 +8766,15 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * normal late multiply pass cannot recognize fused backend opcodes. */
    if (byte_indices)
       NIR_PASS(_, nir, agx_nir_lower_imul64);
+
+   /* The AGX3C packer refuses icmpsel writing a 16-bit register half (the
+    * G18G vkCreateComputePipelines -13 refusals behind omarchy-mlx issue
+    * 662). Widen every 16-bit select's data sources to words so the select
+    * lands in the native iseli32 form (16-bit comparands, word destination),
+    * and truncate back. The native half-destination form has no witness in
+    * the learned tables, so routing around it is the supported shape. */
+   if (agx3c)
+      NIR_PASS(_, nir, agx_nir_lower_i16_select);
 
    /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.
@@ -13112,6 +13154,7 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B,
       key->dev.encoding == AGX_ISA_ENCODING_AGX2, discard_word,
       key->dev.emit_agx3d,
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C,
       form_preamble ? &info->push_count : NULL,
       (form_preamble && key->promote_textures) ? &info->texture_state_count
                                               : NULL,
