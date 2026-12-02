@@ -298,6 +298,25 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       return agx_index_size_16(I->src[s]);
 
    switch (I->op) {
+   case AGX_OPCODE_SCS_STORE_AGX3:
+   case AGX_OPCODE_SCS_STORE_UNIFORM_INDEXED_AGX3:
+   case AGX_OPCODE_SCS_STORE_REGISTER_INDEXED_AGX3:
+   case AGX_OPCODE_SCS_STORE_REGISTER_BASE_AGX3:
+      return s == 0 ? size * util_last_bit(I->mask ? I->mask : 1) : size;
+
+   case AGX_OPCODE_STORE_UVB_M5:
+      return 2 * size;
+
+   case AGX_OPCODE_MATMAD16_AGX3:
+      return s == 2 ? 16 : (agx3_matrix_input_is_int8(I->matrix_type & 15) ? 4 : 8);
+   case AGX_OPCODE_MATMAD8_AGX3:
+      if (I->matrix_type & AGX3_MATRIX_ACCUM_F16)
+         return 2;
+      return s == 2 || (I->matrix_type & 15) == 2 ? 4 : 2;
+   case AGX_OPCODE_SIMD_MATRIX_FMADD32:
+   case AGX_OPCODE_SIMD_MATRIX_FMADD16:
+      /* paired-register fragment operands (2 elements/lane) */
+      return agx_index_size_16(I->src[s]);
    case AGX_OPCODE_MOV:
    case AGX_OPCODE_EXPORT:
       /* Tautological */

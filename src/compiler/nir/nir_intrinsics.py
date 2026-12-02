@@ -1468,8 +1468,16 @@ intrinsic("cmat_bitcast", src_comp=[-1, -1])
 intrinsic("cmat_extract", src_comp=[-1, 1], dest_comp=1)
 intrinsic("cmat_insert", src_comp=[-1, 1, -1, 1])
 intrinsic("cmat_copy", src_comp=[-1, -1])
+<<<<<<< HEAD
 intrinsic("cmat_transpose", src_comp=[-1, -1], indices=[FP_MATH_CTRL])
 intrinsic("cmat_muladd_agx", src_comp=[0, 0, 0], dest_comp=0, bit_sizes=[32], indices=[SRC_TYPE, SRC_TYPE2],
+=======
+intrinsic("cmat_transpose", src_comp=[-1, -1], indices=[SATURATE, CMAT_SIGNED_MASK, FP_MATH_CTRL])
+intrinsic("cmat_get_coordinate", src_comp=[1], dest_comp=2, indices=[CMAT_DESC], bit_sizes=[32])
+# AGX matmad: src[] = { A, B, C }; the result has C's width (f32, or f16 for an
+# f16 accumulator the hardware sums natively).
+intrinsic("cmat_muladd_agx", src_comp=[-1, -1, 0], dest_comp=0, bit_sizes=('src', 2), indices=[SRC_TYPE, SRC_TYPE2, SATURATE],
+>>>>>>> 3d2be912860 (asahi,borealis: add M5 16x16x16 INT8/UINT8 cooperative matrix via iGeMM16x16x16)
           flags=[CAN_ELIMINATE, SUBGROUP])
 
 # src[] = { deref }.
