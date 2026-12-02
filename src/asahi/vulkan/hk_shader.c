@@ -163,19 +163,21 @@ hk_hoist_load_use_order_enabled(const struct hk_physical_device *pdev)
 }
 
 /* Pack 64-bit compute/graphics load/store/atomic preamble base pointers into
- * low uniform slots (< 256 halfwords): default ON on G14C (M2 Max), opt-in on
- * other gen 13/14 variants with AGX_PREAMBLE_BASES_LOW=1, off everywhere with
- * AGX_PREAMBLE_BASES_LOW=0. Part of the compiler flags so toggling it never
- * serves a shader cached under the other setting.
+ * low uniform slots (< 256 halfwords): default ON on G13G (M1) and G14C
+ * (M2 Max), opt-in on other gen 13/14 variants with AGX_PREAMBLE_BASES_LOW=1,
+ * off everywhere with AGX_PREAMBLE_BASES_LOW=0. Part of the compiler flags so
+ * toggling it never serves a shader cached under the other setting.
  */
 static bool
 hk_preamble_bases_low_enabled(const struct hk_physical_device *pdev)
 {
    const unsigned gen = pdev->dev.params.gpu_generation;
-   const bool is_g14c = (gen == 14 && pdev->dev.params.gpu_variant == 'C');
+   const char variant = pdev->dev.params.gpu_variant;
+   const bool default_on =
+      (gen == 13 && variant == 'G') || (gen == 14 && variant == 'C');
 
    return (gen == 13 || gen == 14) &&
-          debug_get_bool_option("AGX_PREAMBLE_BASES_LOW", is_g14c);
+          debug_get_bool_option("AGX_PREAMBLE_BASES_LOW", default_on);
 }
 
 

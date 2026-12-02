@@ -300,7 +300,7 @@ struct agx_device_key {
 
    /* Pack 64-bit preamble load/store/atomic base pointers into low uniform
     * slots (< 256 halfwords) so AGX2 memory instructions read them directly
-    * without emitting per-load mov1 copies. Default ON on G14C, opt-in via AGX_PREAMBLE_BASES_LOW=1.
+    * without emitting per-load mov1 copies. Default ON on G13G and G14C, opt-in via AGX_PREAMBLE_BASES_LOW=1.
     */
    bool preamble_bases_low;
 
