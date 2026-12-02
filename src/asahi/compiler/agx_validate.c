@@ -193,9 +193,17 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_LOCAL_LOAD:
    case AGX_OPCODE_STACK_LOAD:
    case AGX_OPCODE_LD_TILE:
-      if (I->op == AGX_OPCODE_LOCAL_LOAD && I->memory_is_packed) {
-         assert(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B);
-         assert(I->format == AGX_FORMAT_I8 && I->dest[d].size == AGX_SIZE_16);
+      /* Packed bytes: two 8-bit channels per 16-bit register. M5 (AGX3C)
+       * scratch uses the packed form for 8-bit vectors as well
+       * (agx_emit_load_scratch, subgroups.ballot_broadcast.*.i8vec3). */
+      if ((I->op == AGX_OPCODE_LOCAL_LOAD ||
+           I->op == AGX_OPCODE_STACK_LOAD) && I->memory_is_packed) {
+         assert(agx_isa_is_agx3(ctx->key->dev.encoding));
+         const bool packed_local_word =
+            I->op == AGX_OPCODE_LOCAL_LOAD && I->dest[d].size == AGX_SIZE_32 &&
+            I->mask == 0xf;
+         assert(I->format == AGX_FORMAT_I8 &&
+                (I->dest[d].size == AGX_SIZE_16 || packed_local_word));
          return DIV_ROUND_UP(util_bitcount(I->mask), 2);
       }
       if (I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_is_packed) {
@@ -303,9 +311,6 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
    case AGX_OPCODE_SCS_STORE_REGISTER_INDEXED_AGX3:
    case AGX_OPCODE_SCS_STORE_REGISTER_BASE_AGX3:
       return s == 0 ? size * util_last_bit(I->mask ? I->mask : 1) : size;
-
-   case AGX_OPCODE_STORE_UVB_M5:
-      return 2 * size;
 
    case AGX_OPCODE_MATMAD16_AGX3:
       return s == 2 ? 16 : (agx3_matrix_input_is_int8(I->matrix_type & 15) ? 4 : 8);

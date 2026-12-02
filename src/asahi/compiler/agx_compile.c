@@ -1730,6 +1730,37 @@ nir_is_coherent(nir_intrinsic_instr *instr)
           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC);
 }
 
+/* Shared predicate for agx_emit_load(), agx_emit_local_load(), and
+ * agx_emit_alu() so both sites agree on when pack_32_4x8(load 8x4) consumes
+ * the raw packed W8 payload directly. Scoped to AGX3C (non-G18G) to match
+ * agx_nir_opt_u8x4_hsum(); G18G (emit_agx3d) stays excluded until verified on
+ * G18G hardware. */
+static bool
+agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
+                               const nir_intrinsic_instr *ld,
+                               const nir_alu_instr *pack)
+{
+   if (dev->encoding != AGX_ISA_ENCODING_AGX3C || dev->emit_agx3d ||
+       ld->def.num_components != 4 || ld->def.bit_size != 8 ||
+       !list_is_singular(&ld->def.uses))
+      return false;
+
+   if (ld->intrinsic == nir_intrinsic_load_agx) {
+      if (agx_format_for_pipe(nir_intrinsic_format(ld)) != AGX_FORMAT_I8 ||
+          (nir_intrinsic_base(ld) & AGX_NIR_MEMORY_PACKED_COUNT_MASK))
+         return false;
+   } else if (ld->intrinsic != nir_intrinsic_load_shared) {
+      return false;
+   }
+
+   if (pack->op != nir_op_pack_32_4x8 || pack->def.num_components != 1 ||
+       pack->def.bit_size != 32 || pack->src[0].src.ssa != &ld->def)
+      return false;
+
+   return pack->src[0].swizzle[0] == 0 && pack->src[0].swizzle[1] == 1 &&
+          pack->src[0].swizzle[2] == 2 && pack->src[0].swizzle[3] == 3;
+}
+
 /*
  * The G17G normalized-byte attribute fetch. Apple loads the attribute at its
  * own width -- a word for four bytes, a half for two, a byte for one -- and
@@ -2494,8 +2525,25 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
    unsigned nr = instr->def.num_components;
    unsigned mask = BITFIELD_MASK(nr);
 
-   if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   const struct agx_device_key *devkey = &b->shader->key->dev;
+   if ((devkey->encoding == AGX_ISA_ENCODING_AGX3B ||
+        (devkey->encoding == AGX_ISA_ENCODING_AGX3C && !devkey->emit_agx3d)) &&
        format == AGX_FORMAT_I8 && nr > 1) {
+      if (list_is_singular(&instr->def.uses)) {
+         nir_src *use = list_first_entry(&instr->def.uses, nir_src, use_link);
+         if (!nir_src_is_if(use) &&
+             nir_src_parent_instr(use)->type == nir_instr_type_alu) {
+            nir_alu_instr *pack = nir_instr_as_alu(nir_src_parent_instr(use));
+            if (agx_pack_32_4x8_zero_copy_load(&b->shader->key->dev, instr,
+                                               pack)) {
+               agx_local_load_to(b, agx_def_index(&pack->def), base, index,
+                                 format, mask)
+                  ->memory_is_packed = true;
+               return;
+            }
+         }
+      }
+
       /* LDTG returns packed bytes, not one byte in each half register.
        * Keep the vector memory transaction and unpack its physical payload. */
       const unsigned nr_halves = DIV_ROUND_UP(nr, 2);
@@ -6747,6 +6795,28 @@ agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
 static agx_instr *
 agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 {
+   if (instr->op == nir_op_pack_32_4x8 &&
+       instr->def.num_components == 1 && instr->def.bit_size == 32) {
+      nir_def *src = instr->src[0].src.ssa;
+      if (nir_def_instr(src)->type == nir_instr_type_intrinsic &&
+          agx_pack_32_4x8_zero_copy_load(
+             &b->shader->key->dev,
+             nir_instr_as_intrinsic(nir_def_instr(src)), instr))
+         return NULL;
+
+      /* pack_32_4x8 is emitted by agx_nir_opt_u8x4_hsum() and INT8
+       * cooperative matrix lowering on AGX3C (M5 and G18G). */
+      assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
+      agx_index ch[4] = {agx_null()};
+      for (unsigned i = 0; i < 4; ++i)
+         ch[i] = agx_extract_nir_src(b, instr->src[0].src, instr->src[0].swizzle[i]);
+      agx_index packed[2] = {agx_null()};
+      ASSERTED unsigned n_packed =
+         agx_pack_integer_8_agx3(b, ch, 4, AGX_FORMAT_I8, packed);
+      assert(n_packed == 2);
+      return agx_emit_collect_to(b, agx_def_index(&instr->def), 2, packed);
+   }
+
    unsigned srcs = nir_op_infos[instr->op].num_inputs;
    unsigned sz = instr->def.bit_size;
    unsigned src_sz = srcs ? nir_src_bit_size(instr->src[0].src) : 0;

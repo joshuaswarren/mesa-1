@@ -536,6 +536,14 @@ hk_get_device_features(
       /* VK_KHR_shader_quad_control */
       .shaderQuadControl = true,
 
+      /* VK_KHR_cooperative_matrix (gated above) */
+      .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
+
+      /* VK_KHR_shader_bfloat16 (gated above) */
+      .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
+      .shaderBFloat16CooperativeMatrix =
+         supported_extensions->KHR_shader_bfloat16,
+
       /* VK_KHR_shader_subgroup_rotate */
       .shaderSubgroupRotate = true,
       .shaderSubgroupRotateClustered = true,
@@ -1687,8 +1695,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_shader_quad_control = false;
    }
 
-   if (g18g_coopmat_enabled(pdev->dev.chip))
+   if (g18g_coopmat_enabled(pdev->dev.chip)) {
       supported_extensions.KHR_cooperative_matrix = true;
+      supported_extensions.KHR_shader_bfloat16 = true;
+   }
 
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
