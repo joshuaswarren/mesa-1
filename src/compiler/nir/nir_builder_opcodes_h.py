@@ -64,7 +64,6 @@ nir_${name}(nir_builder *build, ${src_decl_list(opcode.num_inputs)})
 % for name, opcode in sorted(INTR_OPCODES.items()):
 % if opcode.indices:
 struct _nir_${name}_indices {
-   int _; /* exists to avoid empty initializers */
 % for index in opcode.indices:
    ${index.c_data_type} ${index.name};
 % endfor
@@ -180,10 +179,10 @@ _nir_build_${name}(nir_builder *build${intrinsic_decl_list(opcode)})
 % if opcode.indices:
 #ifdef __cplusplus
 #define ${intrinsic_prefix(name)}_${name}(build${intrinsic_macro_list(opcode)}, ...) ${'\\\\'}
-_nir_build_${name}(build${intrinsic_macro_list(opcode)}, _nir_${name}_indices{0, __VA_ARGS__})
+_nir_build_${name}(build${intrinsic_macro_list(opcode)}, _nir_${name}_indices{__VA_ARGS__})
 #else
 #define ${intrinsic_prefix(name)}_${name}(build${intrinsic_macro_list(opcode)}, ...) ${'\\\\'}
-_nir_build_${name}(build${intrinsic_macro_list(opcode)}, (struct _nir_${name}_indices){0, __VA_ARGS__})
+_nir_build_${name}(build${intrinsic_macro_list(opcode)}, (struct _nir_${name}_indices){__VA_ARGS__})
 #endif
 % else:
 #define nir_${name} _nir_build_${name}
