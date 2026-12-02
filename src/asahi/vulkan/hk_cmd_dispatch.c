@@ -1889,7 +1889,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * oversized user value cannot exceed it either
        * (w7Q PR-10 smaller finding). */
       const uint32_t batch_limit =
-         MIN2(debug_get_num_option("HK_G18_BATCH", 256), 1400);
+         MIN2(debug_get_num_option("HK_G18_BATCH", 128), 1400);
       const struct drm_asahi_g18_compute_resources launch_resources = {
          .version = 1,
          .flags = 1,
