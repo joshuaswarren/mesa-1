@@ -24,7 +24,7 @@ Measured driver results
 -----------------------
 
 omarchy-mlx builds its Vulkan driver from this fork at ``53ad9af196f5``
-(the merge of #20 on branch ``w7b/hk-lineage-hoist-bf16``). The pin is in
+(the merge of #20 on branch ``w7b/hk-lineage-hoist-bf16``), recorded in
 `packaging/qualified-mesa-commit
 <https://github.com/joshuaswarren/omarchy-mlx/blob/main/packaging/qualified-mesa-commit>`_.
 Linux against macOS on the same Macs with this driver is in the `omarchy-mlx
@@ -32,7 +32,7 @@ parity card <https://github.com/joshuaswarren/omarchy-mlx#how-close-to-macos>`_.
 
 Each row below is a decode A/B from the pull request that made the change.
 Both arms ran on the same Mac with identical greedy output. Before is the
-driver the pull request compared against.
+driver the pull request compared against. Change is After over Before.
 
 .. list-table::
    :header-rows: 1
@@ -64,35 +64,35 @@ driver the pull request compared against.
      - Qwen3.8-2B 4-bit, 512
      - 191.33 (``1650fc1a33``)
      - 202.60
-     - +5.92%
+     - +5.89%
    * - `#16 <https://github.com/joshuaswarren/mesa-1/pull/16>`_ (``c9247802eabf``)
      - yes
      - 14-inch M2 Max MacBook Pro
      - Qwen3.8-2B 4-bit, 2048
      - 187.65 (``1650fc1a33``)
      - 198.77
-     - +5.92%
+     - +5.93%
    * - `#16 <https://github.com/joshuaswarren/mesa-1/pull/16>`_ (``c9247802eabf``)
      - yes
      - 14-inch M2 Max MacBook Pro
-     - Qwen3.5-9B 4-bit, 512
+     - Qwen3.5-9B, 512
      - 62.35 (``1650fc1a33``)
      - 63.86
      - +2.42%
    * - `#16 <https://github.com/joshuaswarren/mesa-1/pull/16>`_ (``c9247802eabf``)
      - yes
      - 14-inch M2 Max MacBook Pro
-     - Qwen3.5-9B 4-bit, 2048
+     - Qwen3.5-9B, 2048
      - 61.26 (``1650fc1a33``)
      - 62.74
-     - +2.38%
+     - +2.42%
    * - `#20 <https://github.com/joshuaswarren/mesa-1/pull/20>`_ (``53ad9af196f5``)
      - yes
      - 14-inch M2 Max MacBook Pro
      - Qwen3.8-2B 4-bit, 512
      - 210.36 (#18, ``4e7b50b45c7d``)
      - 211.52
-     - +0.39%
+     - +0.55%
    * - `#21 <https://github.com/joshuaswarren/mesa-1/pull/21>`_ (``af49eb266b17``)
      - no, newer
      - 16-inch M1 Max MacBook Pro
@@ -108,11 +108,13 @@ driver the pull request compared against.
      - 94.77
      - +0.71%
 
-The rows are not additive across pull requests: each one ran on the omarchy-mlx
-build and kernel of its day. #22 (``c7edee242e2c``, also newer than the pin)
-cut the driver's own CPU time per token by 45.8% on the 16-inch M1 Max MacBook Pro and by
-55.8% on the 13-inch M1 MacBook Pro. Median decode time per token went from
-9.580 to 9.557 ms and from 22.615 to 22.572 ms, with identical greedy output.
+The rows are not additive across pull requests: each one ran on the
+omarchy-mlx build and kernel of its day. #22 (``c7edee242e2c``, also newer
+than the pin) turned on ``HK_FAST_SUBMIT`` by default. Its A/B, measured in
+#13, cut the driver's userspace CPU time per token by 45.8% on the 16-inch
+M1 Max MacBook Pro and by 55.8% on the 13-inch M1 MacBook Pro. Median decode
+time per token went from 9.580 to 9.557 ms and from 22.615 to 22.572 ms,
+with identical greedy output.
 
 Source
 ------
