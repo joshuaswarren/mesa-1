@@ -45,6 +45,10 @@ struct hk_physical_device {
    VkMemoryType mem_types[3];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
+
+   /* Index into mem_types of the pure DEVICE_LOCAL type whose BOs bind with
+    * DRM_ASAHI_BIND_CACHED, or UINT8_MAX when the kernel refuses the flag. */
+   uint8_t cached_weights_type;
    uint64_t sysmem;
 
    struct hk_queue_family queue_families[3];
