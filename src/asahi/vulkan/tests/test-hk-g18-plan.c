@@ -70,12 +70,22 @@ main(void)
          "first launch kept stale plan: regs %u x %u", plan.registers_16,
          plan.local_size[0]);
 
-   /* Staging known (bit0) holds only if every launch knows its staging;
-    * constant program present (bit1) holds if any launch has one. */
-   struct drm_asahi_g18_compute_resources unknown = launch(4, 2, 8, 1, 1);
-   unknown.flags = 2;
-   hk_g18_plan_merge(&plan, false, &unknown);
-   CHECK(plan.flags == 2, "flags 0x%x, want 0x2", plan.flags);
+   /* Staging known (bit0) holds only if every launch knows its staging. A
+    * constant program (bit1) needs bit2 in the kernel, so both survive. */
+   struct drm_asahi_g18_compute_resources constant = launch(4, 2, 8, 1, 1);
+   constant.flags = 6;
+   hk_g18_plan_merge(&plan, false, &constant);
+   CHECK(plan.flags == 6, "flags 0x%x, want 0x6", plan.flags);
+
+   /* Unknown local geometry (bit3) requires zero dims. */
+   struct drm_asahi_g18_compute_resources geometry = launch(4, 2, 0, 0, 0);
+   geometry.flags = 9;
+   hk_g18_plan_merge(&plan, true, &small);
+   hk_g18_plan_merge(&plan, false, &geometry);
+   CHECK(plan.flags == 9 && plan.local_size[0] == 0 &&
+            plan.local_size[1] == 0 && plan.local_size[2] == 0,
+         "flags 0x%x dims %ux%ux%u, want 0x9 and 0x0x0", plan.flags,
+         plan.local_size[0], plan.local_size[1], plan.local_size[2]);
 
    if (failures)
       printf("%d failure(s)\n", failures);

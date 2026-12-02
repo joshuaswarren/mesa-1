@@ -9,12 +9,16 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "drm-uapi/asahi_drm.h"
 
-/* Flag bits that state knowledge (bit0 main staging known, bit2 constant
- * staging known) hold for the stream only if every launch holds them. */
-#define HK_G18_PLAN_KNOWN_FLAGS 0x5u
+/* Bit0 (main staging known) holds for the stream only if every launch holds
+ * it. The kernel requires bit2 (constant staging known) exactly when bit1
+ * (constant program present) is set, so both OR, as does bit3 (local
+ * geometry unknown), which then requires zero dims. */
+#define HK_G18_PLAN_KNOWN_FLAGS 0x1u
+#define HK_G18_PLAN_LOCAL_UNKNOWN 0x8u
 
 static inline uint32_t
 hk_g18_plan_max(uint32_t a, uint32_t b)
@@ -48,6 +52,8 @@ hk_g18_plan_merge(struct drm_asahi_g18_compute_resources *plan, bool first,
 
    plan->flags = (plan->flags & launch->flags & HK_G18_PLAN_KNOWN_FLAGS) |
                  ((plan->flags | launch->flags) & ~HK_G18_PLAN_KNOWN_FLAGS);
+   if (plan->flags & HK_G18_PLAN_LOCAL_UNKNOWN)
+      memset(plan->local_size, 0, sizeof(plan->local_size));
    plan->registers_16 = hk_g18_plan_max(plan->registers_16,
                                         launch->registers_16);
    plan->scratch_bytes = hk_g18_plan_max(plan->scratch_bytes,
