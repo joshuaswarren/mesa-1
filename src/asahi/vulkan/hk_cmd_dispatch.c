@@ -1898,16 +1898,24 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * (w7Q PR-10 smaller finding). */
       const uint32_t batch_limit =
          MIN2(debug_get_num_option("HK_G18_BATCH", 512), 1400);
-      hk_g18_plan_merge(
-         &cs->g18_compute_resources, cs->stats.cmds == 0,
-         &(struct drm_asahi_g18_compute_resources){
-            .version = 1,
-            .flags = 1,
-            .registers_16 = linked->b.nr_gprs,
-            .staging_16 = s->b.info.agx3_staging_halfs,
+      const struct drm_asahi_g18_compute_resources words = hk_g18_plan_launch(
+         &(struct hk_g18_launch_footprint){
+            .gprs = linked->b.nr_gprs,
+            .staging_known = s->b.info.agx3_staging_known,
+            .staging_halfs = s->b.info.agx3_staging_halfs,
             .imageblock_stride = s->b.info.imageblock_stride,
+            .local_bytes = s->b.info.local_size,
+            .scratch_bytes = s->b.info.scratch_size,
+            .spectpr_scratch_bytes = s->b.info.agx3_spectpr_scratch_size,
+            .has_preamble = s->b.info.has_preamble,
+            .preamble_gprs = s->b.info.nr_preamble_gprs,
+            .preamble_scratch_bytes = s->b.info.preamble_scratch_size,
+            .preamble_staging_halfs = s->b.info.agx3_preamble_staging_halfs,
+            .preamble_staging_known = s->b.info.agx3_preamble_staging_known,
             .local_size = {local_size.x, local_size.y, local_size.z},
          });
+      hk_g18_plan_merge(&cs->g18_compute_resources, cs->stats.cmds == 0,
+                        &words);
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary). */
       if (cs->stats.cmds + 1 >= batch_limit) {
