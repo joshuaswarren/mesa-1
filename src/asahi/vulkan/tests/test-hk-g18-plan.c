@@ -110,17 +110,18 @@ main(void)
          w.local_size[0]);
 
    /* Unknown staging must not claim bit0. A preamble sets bit1 and the
-    * constant words; bit2 stays clear (bit2 without bit1 is EINVAL, and the
-    * constant staging is not proven). */
+    * constant words, and bit2 only when its staging is known: the kernel
+    * accepts bit1 only with bit2. */
    w = hk_g18_plan_launch(&(struct hk_g18_launch_footprint){
       .gprs = 8,
       .has_preamble = true,
       .preamble_gprs = 6,
       .preamble_scratch_bytes = 32,
       .preamble_staging_halfs = 4,
+      .preamble_staging_known = true,
       .local_size = {32, 1, 1},
    });
-   CHECK(w.flags == 2, "flags 0x%x, want 0x2", w.flags);
+   CHECK(w.flags == 6, "flags 0x%x, want 0x6", w.flags);
    CHECK(w.constant_registers_16 == 6 && w.constant_scratch_bytes == 32 &&
             w.constant_staging_16 == 4,
          "constant words %u %u %u", w.constant_registers_16,

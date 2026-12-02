@@ -40,20 +40,22 @@ struct hk_g18_launch_footprint {
    uint32_t preamble_gprs;
    uint32_t preamble_scratch_bytes;
    uint32_t preamble_staging_halfs;
+   bool preamble_staging_known;
    uint32_t local_size[3];
 };
 
 /* Version 1 reads local_bytes in 4-byte elements: raw bytes are
- * admission-rejected EINVAL "invalid resource metadata" (#55 probes). Bit2
- * (constant staging known) stays clear: bit2 without bit1 is EINVAL, and
- * no path proves the constant program's staging. */
+ * admission-rejected EINVAL "invalid resource metadata" (#55 probes). The
+ * kernel accepts bit1 (constant program) only with bit2 (its staging known),
+ * so a preamble whose staging is unknown stays refused rather than claimed. */
 static inline struct drm_asahi_g18_compute_resources
 hk_g18_plan_launch(const struct hk_g18_launch_footprint *f)
 {
    const bool pre = f->has_preamble;
    return (struct drm_asahi_g18_compute_resources){
       .version = 1,
-      .flags = (f->staging_known ? 1u : 0u) | (pre ? 2u : 0u),
+      .flags = (f->staging_known ? 1u : 0u) | (pre ? 2u : 0u) |
+               (pre && f->preamble_staging_known ? 4u : 0u),
       .registers_16 = f->gprs,
       .scratch_bytes = f->scratch_bytes,
       .spectpr_scratch_bytes = f->spectpr_scratch_bytes,

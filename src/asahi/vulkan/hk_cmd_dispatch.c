@@ -1911,6 +1911,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .preamble_gprs = s->b.info.nr_preamble_gprs,
             .preamble_scratch_bytes = s->b.info.preamble_scratch_size,
             .preamble_staging_halfs = s->b.info.agx3_preamble_staging_halfs,
+            .preamble_staging_known = s->b.info.agx3_preamble_staging_known,
             .local_size = {local_size.x, local_size.y, local_size.z},
          });
       hk_g18_plan_merge(&cs->g18_compute_resources, cs->stats.cmds == 0,
