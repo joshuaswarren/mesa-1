@@ -19,7 +19,7 @@ struct nir_instr;
 static inline bool
 g18g_coopmat_enabled(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G18G &&
+   return (chip == AGX_CHIP_G18G || chip == AGX_CHIP_G17C) &&
           debug_get_bool_option("ASAHI_G18G_COOPERATIVE_MATRIX", false);
 }
 
