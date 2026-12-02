@@ -140,6 +140,18 @@ if with_tests
   )
 
   test(
+    'hk_g18_plan',
+    executable(
+      'hk_g18_plan_test',
+      files('tests/test-hk-g18-plan.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'hk_agx3_ioto_program_core',
     executable(
       'hk_agx3_ioto_program_core_test',
