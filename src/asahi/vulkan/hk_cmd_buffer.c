@@ -3187,6 +3187,29 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       if (!cs)
          return;
 
+      /* A helper that joins an open batch still wedges the stream's pool
+       * binding even with merged resource words (PR 67 arm A wedged at
+       * G18_APP_COMPUTE_POOL_PENDING): the PR 57 bisection arm that never
+       * wedged is the one where a helper never shares a stream. Terminate
+       * and seal the open stream here so the helper always launches alone
+       * in a stream of its own. */
+      if (cs->stats.cmds > 0) {
+         uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+         if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
+             (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current) <
+                sizeof(terminate)) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         memcpy(cs->current, terminate, sizeof(terminate));
+         cs->current = (uint8_t *)cs->current + sizeof(terminate);
+         cs->g18_dispatch_sealed = true;
+         cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
+         if (!cs)
+            return;
+      }
+
       const uint32_t scratch_bytes =
          MAX3(prog->info.scratch_size, prog->info.agx3_spectpr_scratch_size,
               prog->info.agx3_tps_size);
