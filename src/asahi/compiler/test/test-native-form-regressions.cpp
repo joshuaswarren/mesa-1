@@ -1,6 +1,7 @@
 #include "agx_test.h"
 #include "agx3_alu_core.h"
 #include "agx3_pack.h"
+#include "compiler/nir/nir_builder.h"
 #include <gtest/gtest.h>
 #include <vector>
 
@@ -105,7 +106,7 @@ TEST(NativeForms, HalfSqrtStepAcceptsLastUse)
          util_dynarray binary;
          util_dynarray_init(&binary, mem);
          const bool packed = agx3_pack_binary(b->shader, &binary);
-         EXPECT_TRUE(packed) << agx3_last_pack_refusal();
+         EXPECT_TRUE(packed);
          uint8_t expected[AGX3_ALU_MAX_LENGTH], length;
          ASSERT_TRUE(agx3_alu_sqrt_step_half(
             target.encoding, 4, 3, AGX3_ALU_HINT_CACHE, !m5, 0,
@@ -6212,9 +6213,9 @@ TEST(NativeForms, Agx3bF16Matmad8x8Fields)
 
    uint64_t f[AGX3_MAX_FIELDS];
    const int32_t form =
-      agx3_decode(&agx3b_table, out, length, AGX3_MN_NONE, f);
+      agx3_decode(&agx3b_table, out, length, NULL, f);
    ASSERT_GE(form, 0);
-   EXPECT_EQ(agx3b_table.forms[form].mnemonic, AGX3_MN_f16matmad8x8);
+   EXPECT_EQ(agx3b_table.forms[form].mnemonic, "f16matmad8x8");
    EXPECT_EQ(agx3b_table.forms[form].size, length);
 
    EXPECT_EQ(f[DEST], 16u);
@@ -6244,9 +6245,9 @@ TEST(NativeForms, Agx3bF16Matmad8x8Fields)
    d.dest = d.c = 16;
    ASSERT_TRUE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
    const int32_t f32_form =
-      agx3_decode(&agx3b_table, out, length, AGX3_MN_NONE, f);
+      agx3_decode(&agx3b_table, out, length, NULL, f);
    ASSERT_GE(f32_form, 0);
-   EXPECT_EQ(agx3b_table.forms[f32_form].mnemonic, AGX3_MN_f32matmad8x8);
+   EXPECT_EQ(agx3b_table.forms[f32_form].mnemonic, "f32matmad8x8");
    d.f16_accumulate = true;
 
    EXPECT_FALSE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &d, out, &length));

@@ -122,7 +122,7 @@ agx3_matrix_encode_gemm16(enum agx_isa_encoding encoding,
       for (unsigned i = 0; i < 8; ++i)
          if (d->wait_mask & (1u << i))
             fields[count++] = (struct agx3_field_kv){32 + i, 1};
-      return agx3_bind_compose(encoding, AGX3_MN_iGeMM16x16x16, 0, base,
+      return agx3_bind_compose(encoding, "iGeMM16x16x16", 0, base,
                                sizeof(base) / sizeof(base[0]), fields, count,
                                out, length);
    }
