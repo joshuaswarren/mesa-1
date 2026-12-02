@@ -23,6 +23,7 @@
 #include "asahi/lib/agx3_cdm_direct_launch_semantic_core.h"
 #include "asahi/compiler/agx_debug.h"
 #include "hk_agx3_vdm_decode.h"
+#include "hk_g18_plan.h"
 #include "asahi/lib/agx_ioto_load_core.h"
 #include "hk_buffer.h"
 #include "hk_cmd_pool.h"
@@ -3379,24 +3380,24 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       memcpy(sink.data + sink.length, terminate, sizeof(terminate));
       sink.length += sizeof(terminate);
       cs->current = sink.data + sink.length;
+      /* The helper may join an open user batch (AGX_BARRIER_ALL targets
+       * current_cs.cs) and seal it: fold into that batch's plan. */
+      hk_g18_plan_merge(
+         &cs->g18_compute_resources, cs->stats.cmds == 0,
+         &(struct drm_asahi_g18_compute_resources){
+            .version = 1,
+            .flags = 1,
+            .registers_16 = prog->info.nr_gprs,
+            .scratch_bytes = prog->info.scratch_size,
+            .spectpr_scratch_bytes = prog->info.agx3_spectpr_scratch_size,
+            .staging_16 = prog->info.agx3_staging_halfs,
+            .local_bytes = prog->info.local_size,
+            .imageblock_stride = prog->info.imageblock_stride,
+            .local_size = {prog->b.workgroup.x, prog->b.workgroup.y,
+                           prog->b.workgroup.z},
+         });
       cs->stats.cmds++;
       cs->g18_dispatch_sealed = true;
-      /* Overwrite (last-wins) as in the admitted shape: this branch seals
-       * the stream, so it ends a batch rather than joining one; the
-       * validator-safe cross-launch merge is the rel28 work (per-bit flag
-       * OR, largest-product local dims). */
-      cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
-         .version = 1,
-         .flags = 1,
-         .registers_16 = prog->info.nr_gprs,
-         .scratch_bytes = prog->info.scratch_size,
-         .spectpr_scratch_bytes = prog->info.agx3_spectpr_scratch_size,
-         .staging_16 = prog->info.agx3_staging_halfs,
-         .local_bytes = prog->info.local_size,
-         .imageblock_stride = prog->info.imageblock_stride,
-         .local_size = {prog->b.workgroup.x, prog->b.workgroup.y,
-                        prog->b.workgroup.z},
-      };
       hk_cmd_buffer_retain_bo(cmd, prog->bo);
       return;
    }
