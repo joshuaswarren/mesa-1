@@ -87,6 +87,56 @@ main(void)
          "flags 0x%x dims %ux%ux%u, want 0x9 and 0x0x0", plan.flags,
          plan.local_size[0], plan.local_size[1], plan.local_size[2]);
 
+   /* One launch's words. Shared memory is declared in 4-byte elements at
+    * version 1: raw bytes are admission-rejected EINVAL (#55 probes). */
+   struct drm_asahi_g18_compute_resources w = hk_g18_plan_launch(
+      &(struct hk_g18_launch_footprint){
+         .gprs = 40,
+         .staging_known = true,
+         .staging_halfs = 12,
+         .local_bytes = 4096,
+         .scratch_bytes = 256,
+         .spectpr_scratch_bytes = 128,
+         .local_size = {256, 1, 1},
+      });
+   CHECK(w.version == 1 && w.flags == 1, "version %u flags 0x%x", w.version,
+         w.flags);
+   CHECK(w.local_bytes == 1024, "local_bytes %u, want 1024 elements",
+         w.local_bytes);
+   CHECK(w.scratch_bytes == 256 && w.spectpr_scratch_bytes == 128,
+         "scratch %u spectpr %u", w.scratch_bytes, w.spectpr_scratch_bytes);
+   CHECK(w.registers_16 == 40 && w.staging_16 == 12 && w.local_size[0] == 256,
+         "regs %u staging %u x %u", w.registers_16, w.staging_16,
+         w.local_size[0]);
+
+   /* Unknown staging must not claim bit0. A preamble sets bit1 and the
+    * constant words; bit2 stays clear (bit2 without bit1 is EINVAL, and the
+    * constant staging is not proven). */
+   w = hk_g18_plan_launch(&(struct hk_g18_launch_footprint){
+      .gprs = 8,
+      .has_preamble = true,
+      .preamble_gprs = 6,
+      .preamble_scratch_bytes = 32,
+      .preamble_staging_halfs = 4,
+      .local_size = {32, 1, 1},
+   });
+   CHECK(w.flags == 2, "flags 0x%x, want 0x2", w.flags);
+   CHECK(w.constant_registers_16 == 6 && w.constant_scratch_bytes == 32 &&
+            w.constant_staging_16 == 4,
+         "constant words %u %u %u", w.constant_registers_16,
+         w.constant_scratch_bytes, w.constant_staging_16);
+
+   /* Without a preamble its fields are not declared. */
+   w = hk_g18_plan_launch(&(struct hk_g18_launch_footprint){
+      .gprs = 8,
+      .staging_known = true,
+      .preamble_gprs = 6,
+      .local_size = {32, 1, 1},
+   });
+   CHECK(w.flags == 1 && w.constant_registers_16 == 0,
+         "no preamble: flags 0x%x constant regs %u", w.flags,
+         w.constant_registers_16);
+
    if (failures)
       printf("%d failure(s)\n", failures);
    else

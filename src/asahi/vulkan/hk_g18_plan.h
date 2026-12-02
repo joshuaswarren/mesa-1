@@ -26,6 +26,47 @@ hk_g18_plan_max(uint32_t a, uint32_t b)
    return a > b ? a : b;
 }
 
+/* What one launch's shader declares, in compiler units (local and scratch
+ * footprints in bytes, registers and staging in halfwords). */
+struct hk_g18_launch_footprint {
+   uint32_t gprs;
+   bool staging_known;
+   uint32_t staging_halfs;
+   uint32_t imageblock_stride;
+   uint32_t local_bytes;
+   uint32_t scratch_bytes;
+   uint32_t spectpr_scratch_bytes;
+   bool has_preamble;
+   uint32_t preamble_gprs;
+   uint32_t preamble_scratch_bytes;
+   uint32_t preamble_staging_halfs;
+   uint32_t local_size[3];
+};
+
+/* Version 1 reads local_bytes in 4-byte elements: raw bytes are
+ * admission-rejected EINVAL "invalid resource metadata" (#55 probes). Bit2
+ * (constant staging known) stays clear: bit2 without bit1 is EINVAL, and
+ * no path proves the constant program's staging. */
+static inline struct drm_asahi_g18_compute_resources
+hk_g18_plan_launch(const struct hk_g18_launch_footprint *f)
+{
+   const bool pre = f->has_preamble;
+   return (struct drm_asahi_g18_compute_resources){
+      .version = 1,
+      .flags = (f->staging_known ? 1u : 0u) | (pre ? 2u : 0u),
+      .registers_16 = f->gprs,
+      .scratch_bytes = f->scratch_bytes,
+      .spectpr_scratch_bytes = f->spectpr_scratch_bytes,
+      .staging_16 = f->staging_halfs,
+      .constant_registers_16 = pre ? f->preamble_gprs : 0,
+      .constant_scratch_bytes = pre ? f->preamble_scratch_bytes : 0,
+      .constant_staging_16 = pre ? f->preamble_staging_halfs : 0,
+      .local_bytes = f->local_bytes / 4,
+      .imageblock_stride = f->imageblock_stride,
+      .local_size = {f->local_size[0], f->local_size[1], f->local_size[2]},
+   };
+}
+
 /* Fold one launch into the plan of the stream it joins. The kernel sizes the
  * stream's pool, SMA and counters from these words alone, so a later small
  * launch (job 131: 1024-thread launches, then a small helper) must never
