@@ -85,7 +85,7 @@ void
 hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                             struct agx_cdm_launch_word_0_packed launch,
                             uint32_t usc, struct agx_grid grid,
-                            struct agx_workgroup wg)
+                            struct agx_workgroup wg, bool ssbo_only)
 {
    hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
    cs->stats.cmds++;
@@ -93,7 +93,19 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    if (HK_PERF(dev, ALWAYSCDMBARRIER)) {
       cs->current =
          agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch, usc);
-      hk_cdm_cache_flush(dev, cs);
+
+      /* SSBO-only launches on the compute stream need only the minimal
+       * coherent barrier set on chips that passed the bisect gate (G14G).
+       * Launches on the graphics-adjacent control streams are ordered
+       * against render work, an unproven case, so they keep the full set;
+       * explicit ordering flushes elsewhere emit it too. */
+      if (dev->cdm_minimal_ssbo && !dev->cdm_barrier_mask && ssbo_only &&
+          cs == cs->cmd->current_cs.cs) {
+         cs->current = agx_cdm_barrier_minimal(cs->current);
+         cs->stats.flushes++;
+      } else {
+         hk_cdm_cache_flush(dev, cs);
+      }
       return;
    }
 
@@ -140,7 +152,8 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
+   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
+                               hk_info_ssbo_only(info));
 }
 
 static void

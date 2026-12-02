@@ -144,6 +144,9 @@ struct agx_shader_info {
    /* Potentially uses the sampler heap (conservative) */
    bool uses_sampler_heap;
 
+   /* Writes images through the PBE path (image store / block image store) */
+   bool writes_images;
+
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
 
