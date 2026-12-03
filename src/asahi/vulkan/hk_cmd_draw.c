@@ -3080,7 +3080,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Root must be uploaded after the above, which touch the root */
    if (gfx->descriptors.root_dirty) {
       gfx->root =
-         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, 0);
 
       /* Tess parameters depend on the root address, so we defer the upload
        * until after uploading root. But the root depends on the tess address,

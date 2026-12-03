@@ -822,7 +822,8 @@ void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
-                                   VkPipelineBindPoint bind_point);
+                                   VkPipelineBindPoint bind_point,
+                                   uint16_t num_dynamic_buffers);
 
 void hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s);
