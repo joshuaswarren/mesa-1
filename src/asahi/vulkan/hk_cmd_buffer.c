@@ -538,8 +538,13 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
 {
    u_foreach_bit(set_idx, desc->push_dirty) {
       struct hk_push_descriptor_set *push_set = desc->push[set_idx];
+      /* Upload only the pushed blob: the set layout bounds every shader
+       * read, so the never-pushed tail cannot be sampled. */
+      size_t blob = push_set->blob_size
+                       ? push_set->blob_size
+                       : sizeof(push_set->data);
       uint64_t push_set_addr = hk_pool_upload(
-         cmd, push_set->data, sizeof(push_set->data), HK_MIN_UBO_ALIGNMENT);
+         cmd, push_set->data, blob, HK_MIN_UBO_ALIGNMENT);
 
       desc->root.sets[set_idx] = push_set_addr;
       desc->set_sizes[set_idx] = sizeof(push_set->data);
@@ -662,6 +667,20 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* FNV-1a over the root table minus the self-reflective root_desc_addr
+ * word: a cheap content key for USC reuse decisions only. */
+static uint32_t
+hk_usc_root_hash(const void *data, size_t size)
+{
+   const uint8_t *p = data;
+   uint32_t hash = 2166136261u;
+   for (size_t i = 0; i < size; ++i) {
+      hash ^= p[i];
+      hash *= 16777619u;
+   }
+   return hash;
+}
+
 uint32_t
 hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                     struct hk_linked_shader *linked)
@@ -669,6 +688,20 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    mesa_shader_stage sw_stage = s->info.stage;
+
+   /* USC bytes are a pure function of the root table bytes and the linked
+    * shader, so unchanged root content lets consecutive launches reuse the
+    * previous block and skip the root upload. The pool is append-only for
+    * the life of the recording, so the cached block stays live. Hash skips
+    * root_desc_addr, which upload mutates to the block's own address. */
+   if (sw_stage == MESA_SHADER_COMPUTE && cmd->state.cs.usc_valid &&
+       cmd->state.cs.usc_linked == (const void *)linked) {
+      uint32_t hash = hk_usc_root_hash(
+         (const uint8_t *)&cmd->state.cs.descriptors.root + 8,
+         sizeof(cmd->state.cs.descriptors.root) - 8);
+      if (hash == cmd->state.cs.usc_hash)
+         return cmd->state.cs.usc_off;
+   }
 
    unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
    unsigned push_ranges = 2;
@@ -749,7 +782,17 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
 
    agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
-   return agx_usc_addr(&dev->dev, t.gpu);
+
+   uint32_t usc_off = agx_usc_addr(&dev->dev, t.gpu);
+   if (sw_stage == MESA_SHADER_COMPUTE) {
+      cmd->state.cs.usc_linked = (const void *)linked;
+      cmd->state.cs.usc_hash = hk_usc_root_hash(
+         (const uint8_t *)&cmd->state.cs.descriptors.root + 8,
+         sizeof(cmd->state.cs.descriptors.root) - 8);
+      cmd->state.cs.usc_off = usc_off;
+      cmd->state.cs.usc_valid = true;
+   }
+   return usc_off;
 }
 
 void

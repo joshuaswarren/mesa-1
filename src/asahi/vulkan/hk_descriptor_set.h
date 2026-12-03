@@ -97,6 +97,9 @@ hk_descriptor_set_addr(const struct hk_descriptor_set *set)
 
 struct hk_push_descriptor_set {
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
+   /* Bytes of data[] defined by the pushed set: the layout bounds every
+    * shader read, so uploads stop here instead of the whole buffer. */
+   uint32_t blob_size;
 };
 
 void hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,

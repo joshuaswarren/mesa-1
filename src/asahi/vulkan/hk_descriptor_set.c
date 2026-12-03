@@ -398,6 +398,8 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          break;
       }
    }
+
+   push_set->blob_size = layout->non_variable_descriptor_buffer_size;
 }
 
 static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
@@ -803,4 +805,5 @@ hk_push_descriptor_set_update_template(
       .mapped_ptr = push_set->data,
    };
    hk_descriptor_set_write_template(&tmp_set, template, data);
+   push_set->blob_size = layout->non_variable_descriptor_buffer_size;
 }
