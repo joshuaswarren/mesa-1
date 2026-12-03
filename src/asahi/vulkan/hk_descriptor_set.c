@@ -338,6 +338,21 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
    }
 }
 
+/* A variable-count binding writes descriptors past
+ * non_variable_descriptor_buffer_size, so with one present the pushed
+ * blob must cover the whole data buffer; otherwise the shader reads
+ * descriptors past the uploaded blob (w82 review). */
+static uint32_t
+hk_push_descriptor_blob_size(const struct hk_descriptor_set_layout *layout)
+{
+   for (uint32_t b = 0; b < layout->binding_count; ++b) {
+      if (layout->binding[b].flags &
+          VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+         return HK_PUSH_DESCRIPTOR_SET_SIZE;
+   }
+   return layout->non_variable_descriptor_buffer_size;
+}
+
 void
 hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
                               struct hk_descriptor_set_layout *layout,
@@ -398,6 +413,8 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          break;
       }
    }
+
+   push_set->blob_size = hk_push_descriptor_blob_size(layout);
 }
 
 static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
@@ -803,4 +820,5 @@ hk_push_descriptor_set_update_template(
       .mapped_ptr = push_set->data,
    };
    hk_descriptor_set_write_template(&tmp_set, template, data);
+   push_set->blob_size = hk_push_descriptor_blob_size(layout);
 }

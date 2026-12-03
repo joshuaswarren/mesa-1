@@ -295,6 +295,12 @@ struct hk_graphics_state {
 struct hk_compute_state {
    struct hk_descriptor_state descriptors;
    struct hk_api_shader *shader;
+   /* Last uploaded USC block: reused when the root table bytes and the
+    * linked shader are unchanged. Cleared by invalidate. */
+   const void *usc_linked;
+   uint64_t usc_hash;
+   uint32_t usc_off;
+   bool usc_valid;
 };
 
 struct hk_cmd_push {
@@ -816,7 +822,8 @@ void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
-                                   VkPipelineBindPoint bind_point);
+                                   VkPipelineBindPoint bind_point,
+                                   uint16_t num_dynamic_buffers);
 
 void hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s);

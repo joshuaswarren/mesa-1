@@ -538,8 +538,13 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
 {
    u_foreach_bit(set_idx, desc->push_dirty) {
       struct hk_push_descriptor_set *push_set = desc->push[set_idx];
+      /* Upload only the pushed blob: the set layout bounds every shader
+       * read, so the never-pushed tail cannot be sampled. */
+      size_t blob = push_set->blob_size
+                       ? push_set->blob_size
+                       : sizeof(push_set->data);
       uint64_t push_set_addr = hk_pool_upload(
-         cmd, push_set->data, sizeof(push_set->data), HK_MIN_UBO_ALIGNMENT);
+         cmd, push_set->data, blob, HK_MIN_UBO_ALIGNMENT);
 
       desc->root.sets[set_idx] = push_set_addr;
       desc->set_sizes[set_idx] = sizeof(push_set->data);
@@ -577,18 +582,29 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
 
 uint64_t
 hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
-                          VkPipelineBindPoint bind_point)
+                          VkPipelineBindPoint bind_point,
+                          uint16_t num_dynamic_buffers)
 {
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    struct hk_root_descriptor_table *root = &desc->root;
 
-   struct agx_ptr root_ptr = hk_pool_alloc(cmd, sizeof(*root), 8);
+   /* Compute prefix (wFK arm1b): when the dispatching shader's layout has
+    * no dynamic buffers, everything compute shaders can reference lives in
+    * the prefix, so the dynamic-buffer tail is skipped. Graphics and
+    * compute-with-dynamics upload the full table. */
+   size_t upload_size = sizeof(*root);
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE &&
+       num_dynamic_buffers == 0) {
+      upload_size = offsetof(struct hk_root_descriptor_table, dynamic_buffers);
+   }
+
+   struct agx_ptr root_ptr = hk_pool_alloc(cmd, upload_size, 8);
    if (!root_ptr.gpu)
       return 0;
 
    root->root_desc_addr = root_ptr.gpu;
 
-   memcpy(root_ptr.cpu, root, sizeof(*root));
+   memcpy(root_ptr.cpu, root, upload_size);
    return root_ptr.gpu;
 }
 
@@ -662,6 +678,24 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* FNV-1a (64-bit) over the root table minus the self-reflective
+ * root_desc_addr word: a content key for USC reuse decisions. A 64-bit
+ * hash makes a silent collision between two different root tables
+ * vanishingly unlikely (2^-64 per comparison vs the 32-bit variant's
+ * 2^-32, which w72 flagged as a silent-corruption risk in decode's
+ * thousands-of-dispatches recording). */
+static uint64_t
+hk_usc_root_hash(const void *data, size_t size)
+{
+   const uint8_t *p = data;
+   uint64_t hash = 14695981039346656037ULL;
+   for (size_t i = 0; i < size; ++i) {
+      hash ^= p[i];
+      hash *= 1099511628211ULL;
+   }
+   return hash;
+}
+
 uint32_t
 hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                     struct hk_linked_shader *linked)
@@ -669,6 +703,20 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    mesa_shader_stage sw_stage = s->info.stage;
+
+   /* USC bytes are a pure function of the root table bytes and the linked
+    * shader, so unchanged root content lets consecutive launches reuse the
+    * previous block and skip the root upload. The pool is append-only for
+    * the life of the recording, so the cached block stays live. Hash skips
+    * root_desc_addr, which upload mutates to the block's own address. */
+   if (sw_stage == MESA_SHADER_COMPUTE && cmd->state.cs.usc_valid &&
+       cmd->state.cs.usc_linked == (const void *)linked) {
+      uint64_t hash = hk_usc_root_hash(
+         (const uint8_t *)&cmd->state.cs.descriptors.root + 8,
+         sizeof(cmd->state.cs.descriptors.root) - 8);
+      if (hash == cmd->state.cs.usc_hash)
+         return cmd->state.cs.usc_off;
+   }
 
    unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
    unsigned push_ranges = 2;
@@ -685,7 +733,11 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    uint64_t root_ptr;
 
    if (sw_stage == MESA_SHADER_COMPUTE) {
-      root_ptr = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      /* The prefix skips the dynamic_buffers tail; a shader whose layout
+       * declares dynamics gets the full table so release builds are safe
+       * for every compute pipeline (w82 review of the debug-only assert). */
+      root_ptr = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           s->info.num_dynamic_buffers);
    } else {
       root_ptr = cmd->state.gfx.root;
    }
@@ -749,7 +801,17 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
 
    agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
-   return agx_usc_addr(&dev->dev, t.gpu);
+
+   uint32_t usc_off = agx_usc_addr(&dev->dev, t.gpu);
+   if (sw_stage == MESA_SHADER_COMPUTE) {
+      cmd->state.cs.usc_linked = (const void *)linked;
+      cmd->state.cs.usc_hash = hk_usc_root_hash(
+         (const uint8_t *)&cmd->state.cs.descriptors.root + 8,
+         sizeof(cmd->state.cs.descriptors.root) - 8);
+      cmd->state.cs.usc_off = usc_off;
+      cmd->state.cs.usc_valid = true;
+   }
+   return usc_off;
 }
 
 void
