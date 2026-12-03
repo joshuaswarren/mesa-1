@@ -10,6 +10,14 @@
 #include "drm-uapi/asahi_drm.h"
 
 /*
+ * local_bytes is in 4-byte ELEMENTS at version=1 (the kernel scales by four
+ * on the way in), so every producer must divide agx_prog_info.local_size,
+ * which is raw bytes, through this helper. Raw bytes were measured
+ * admission-rejected EINVAL "invalid resource metadata" on G18G.
+ */
+#define HK_G18_LOCAL_BYTES(prog_local_size_bytes) ((prog_local_size_bytes) / 4u)
+
+/*
  * A G18G compute stream carries one set of resource words, and the kernel
  * sizes the firmware plan (SMA pages, warps, counters) of every launch in the
  * stream from that set alone. Each launch that joins the stream, user

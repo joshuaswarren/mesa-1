@@ -1935,7 +1935,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             s->b.info.has_preamble ? s->b.info.preamble_scratch_size : 0,
          .constant_staging_16 =
             s->b.info.has_preamble ? s->b.info.agx3_preamble_staging_halfs : 0,
-         .local_bytes = s->b.info.local_size / 4,
+         .local_bytes = HK_G18_LOCAL_BYTES(s->b.info.local_size),
          .imageblock_stride = s->b.info.imageblock_stride,
          .local_size = {local_size.x, local_size.y, local_size.z},
       };

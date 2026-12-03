@@ -80,6 +80,10 @@ main(void)
    hk_g18_merge_compute_resources(&acc, &unknown, false);
    CHECK(acc.flags == 2);
 
+   /* local_bytes is in 4-byte elements at version=1; both producers must
+    * construct it through HK_G18_LOCAL_BYTES (see hk_g18_resources.h). */
+   CHECK(HK_G18_LOCAL_BYTES(256u) == 64u);
+
    if (failures)
       return 1;
    printf("hk_g18_resources: ok\n");
