@@ -64,7 +64,13 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    cs->current =
       agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch, usc);
 
-   hk_cdm_cache_flush(dev, cs);
+   /* GPU-CPU coherency barrier on the first launch of the control stream
+    * only: the uniform pool is append-only for the life of the recording,
+    * so later launches reference addresses the GPU has never cached.
+    * Intra-stream hazards require an explicit vkCmdPipelineBarrier, which
+    * ends the control stream. (wFK empirical arm P3.) */
+   if (cs->stats.flushes == 0u)
+      hk_cdm_cache_flush(dev, cs);
 }
 
 void
