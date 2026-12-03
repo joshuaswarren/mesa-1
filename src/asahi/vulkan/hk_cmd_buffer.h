@@ -298,7 +298,7 @@ struct hk_compute_state {
    /* Last uploaded USC block: reused when the root table bytes and the
     * linked shader are unchanged. Cleared by invalidate. */
    const void *usc_linked;
-   uint32_t usc_hash;
+   uint64_t usc_hash;
    uint32_t usc_off;
    bool usc_valid;
 };

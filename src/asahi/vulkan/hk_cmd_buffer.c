@@ -593,6 +593,14 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
     * the full table. */
    size_t upload_size = sizeof(*root);
    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      /* The prefix ends at dynamic_buffers. If a compute pipeline binds
+       * dynamic UBOs, the tail bytes are not uploaded — silent corruption.
+       * Debug builds fail loudly; release builds must widen the prefix or
+       * gate it on the bound layout's dynamic-offset count. */
+      assert(root->set_dynamic_buffer_start[HK_MAX_SETS - 1] == 0 &&
+             "compute prefix root upload assumes no dynamic UBOs: "
+             "the dynamic_buffers tail is not uploaded, so a compute "
+             "pipeline with dynamic offsets would read stale pool bytes");
       upload_size = offsetof(struct hk_root_descriptor_table, dynamic_buffers);
    }
 
@@ -676,16 +684,20 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
-/* FNV-1a over the root table minus the self-reflective root_desc_addr
- * word: a cheap content key for USC reuse decisions only. */
-static uint32_t
+/* FNV-1a (64-bit) over the root table minus the self-reflective
+ * root_desc_addr word: a content key for USC reuse decisions. A 64-bit
+ * hash makes a silent collision between two different root tables
+ * vanishingly unlikely (2^-64 per comparison vs the 32-bit variant's
+ * 2^-32, which w72 flagged as a silent-corruption risk in decode's
+ * thousands-of-dispatches recording). */
+static uint64_t
 hk_usc_root_hash(const void *data, size_t size)
 {
    const uint8_t *p = data;
-   uint32_t hash = 2166136261u;
+   uint64_t hash = 14695981039346656037ULL;
    for (size_t i = 0; i < size; ++i) {
       hash ^= p[i];
-      hash *= 16777619u;
+      hash *= 1099511628211ULL;
    }
    return hash;
 }
