@@ -124,7 +124,17 @@ def main():
             if local_sha == ZERO:
                 continue  # deletion
             if remote_sha == ZERO:
-                ranges = [local_sha]  # new ref: full history, conservative
+                # New ref: scan only what this push adds on top of the fork
+                # default branch. A mesa fork's full history is the upstream
+                # project's public text (docs carry example /home paths and
+                # IPs), so scanning it blocks every legitimate first push.
+                repo_env = os.environ.get("PRIVACY_REPO", "")
+                mb = subprocess.run(
+                    ["git", "-C", repo_env, "merge-base", "origin/main",
+                     local_sha], capture_output=True)
+                base = mb.stdout.decode().strip() if mb.returncode == 0 \
+                    and mb.stdout.strip() else "origin/main"
+                ranges = ["%s..%s" % (base, local_sha)]
             else:
                 ranges = ["%s..%s" % (remote_sha, local_sha)]
             for rng in ranges:
