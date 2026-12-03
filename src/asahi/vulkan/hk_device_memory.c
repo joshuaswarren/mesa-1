@@ -143,7 +143,12 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
+      /* The cached weights type refuses external handles at allocate time;
+       * advertising it here would send device-local-first allocators into
+       * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
+      if (t == pdev->cached_weights_type)
+         continue;
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -180,6 +185,16 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    const unsigned flags = hk_memory_type_flags(type, handle_types);
 
+   /* The cached DEVICE_LOCAL type binds with DRM_ASAHI_BIND_CACHED: its
+    * pages may live in the GPU-side cache where CPU stores do not snoop.
+    * External handles let another client CPU-write them, so they are
+    * refused on this type. */
+   const bool cached_binds =
+      pAllocateInfo->memoryTypeIndex == pdev->cached_weights_type;
+   if (cached_binds && handle_types)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "cached DEVICE_LOCAL memory is not exportable");
+
    uint32_t alignment = 16384; /* Apple page size */
 
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
@@ -212,6 +227,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_SHAREABLE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
+      if (cached_binds)
+         flags |= AGX_BO_CACHED;
 
       mem->bo = agx_bo_create(&dev->dev, aligned_size, 0, flags, "App memory");
       if (!mem->bo) {
@@ -297,6 +314,16 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    const VkDeviceSize offset = pMemoryMapInfo->offset;
    const VkDeviceSize size = vk_device_memory_range(
       &mem->vk, pMemoryMapInfo->offset, pMemoryMapInfo->size);
+
+   /* Non-HOST_VISIBLE memory cannot be mapped; on the cached type a CPU
+    * store would also never reach the GPU-side cache. */
+   {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!(pdev->mem_types[mem->vk.memory_type_index].propertyFlags &
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                          "memory is not host visible");
+   }
 
    void *fixed_addr = NULL;
    if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
