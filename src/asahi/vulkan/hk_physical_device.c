@@ -1224,7 +1224,7 @@ hk_cached_binds_supported(struct agx_device *dev)
    return supported;
 }
 
-static VkResult
+VkResult
 hk_create_drm_physical_device(struct vk_instance *_instance,
                               drmDevicePtr drm_device,
                               struct vk_physical_device **pdev_out)
