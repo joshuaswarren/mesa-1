@@ -590,17 +590,11 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    /* Compute prefix (wFK arm1b): everything compute shaders can reference
     * except the dynamic-buffer tail, which the omarchy-stage users this arm
     * targets do not employ. Graphics uploads are handled elsewhere and keep
-    * the full table. */
+    * the full table. Whether a compute pipeline actually references
+    * dynamic buffers is checked at the call site against the dispatching
+    * shader's compile-time layout info, which this function cannot see. */
    size_t upload_size = sizeof(*root);
    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-      /* The prefix ends at dynamic_buffers. If a compute pipeline binds
-       * dynamic UBOs, the tail bytes are not uploaded — silent corruption.
-       * Debug builds fail loudly; release builds must widen the prefix or
-       * gate it on the bound layout's dynamic-offset count. */
-      assert(root->set_dynamic_buffer_start[HK_MAX_SETS - 1] == 0 &&
-             "compute prefix root upload assumes no dynamic UBOs: "
-             "the dynamic_buffers tail is not uploaded, so a compute "
-             "pipeline with dynamic offsets would read stale pool bytes");
       upload_size = offsetof(struct hk_root_descriptor_table, dynamic_buffers);
    }
 
@@ -717,7 +711,7 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * root_desc_addr, which upload mutates to the block's own address. */
    if (sw_stage == MESA_SHADER_COMPUTE && cmd->state.cs.usc_valid &&
        cmd->state.cs.usc_linked == (const void *)linked) {
-      uint32_t hash = hk_usc_root_hash(
+      uint64_t hash = hk_usc_root_hash(
          (const uint8_t *)&cmd->state.cs.descriptors.root + 8,
          sizeof(cmd->state.cs.descriptors.root) - 8);
       if (hash == cmd->state.cs.usc_hash)
@@ -739,6 +733,15 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    uint64_t root_ptr;
 
    if (sw_stage == MESA_SHADER_COMPUTE) {
+      /* The compute root prefix stops before dynamic_buffers. If this
+       * pipeline's layout declares dynamic UBOs, the shader would read
+       * stale pool bytes - fail loudly in debug. The count is recorded on
+       * the shader at compile time from its set layouts, so the check is
+       * exact: a layout without dynamics can never fire it. Release builds
+       * must widen the prefix to the full table if compute dynamics ever
+       * become a supported configuration. */
+      assert(s->info.num_dynamic_buffers == 0 &&
+             "compute prefix root upload assumes no dynamic UBOs");
       root_ptr = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    } else {
       root_ptr = cmd->state.gfx.root;

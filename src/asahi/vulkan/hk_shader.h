@@ -109,6 +109,11 @@ struct hk_shader_info {
    uint8_t cull_distance_array_size;
    uint8_t set_count;
 
+   /* Total dynamic buffers in the compiling pipeline layout. Compute uses
+    * this to guard the USC root prefix upload, which omits the
+    * dynamic_buffers tail. */
+   uint16_t num_dynamic_buffers;
+
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.
     */

@@ -1498,6 +1498,16 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
       }
    }
 
+   /* Record the compiling layout's total dynamic buffer count on every
+    * variant: hk_upload_usc_words guards the compute root prefix on it. */
+   unsigned num_dynamic = 0;
+   for (unsigned s = 0; s < info->set_layout_count; ++s) {
+      if (info->set_layouts[s])
+         num_dynamic += info->set_layouts[s]->dynamic_descriptor_count;
+   }
+   for (unsigned v = 0; v < hk_num_variants(info->stage); ++v)
+      obj->variants[v].info.num_dynamic_buffers = num_dynamic;
+
    *shader_out = obj;
    return VK_SUCCESS;
 }
