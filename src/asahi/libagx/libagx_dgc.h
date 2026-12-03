@@ -369,7 +369,8 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 }
 
 static inline GLOBAL uint32_t *
-agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
+agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip,
+                uint32_t gpu_generation)
 {
    agx_push(out, CDM_BARRIER, cfg) {
       cfg.unk_5 = true;
@@ -400,6 +401,14 @@ agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
          cfg.unk_7 = true;
       }
 
+      /* G17C (M5 Max, gpu_generation 17, multi-cluster): adopt the measured
+       * G13G reduced set {4,7} on top of the base, skipping the kitchen
+       * sink, pending this arm's own measured ABBA. (wFK empirical arm.) */
+      if (chip == AGX_CHIP_G14X && gpu_generation >= 17) {
+         cfg.unk_4 = true;
+         cfg.unk_7 = true;
+      }
+
       /* With multiple launches in the same CDM stream, we can get cache
        * coherency (? or sync?) issues. We hit this with blits, which need - in
        * between dispatches - need the PBE cache to be flushed and the texture
@@ -407,7 +416,8 @@ agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
        * let's just set these after every launch to be safe. We can revisit in
        * the future when we figure out what the bits mean.
        */
-      if (chip != AGX_CHIP_G13G) {
+      if (chip != AGX_CHIP_G13G &&
+          !(chip == AGX_CHIP_G14X && gpu_generation >= 17)) {
          cfg.unk_0 = true;
          cfg.unk_1 = true;
          cfg.unk_2 = true;
