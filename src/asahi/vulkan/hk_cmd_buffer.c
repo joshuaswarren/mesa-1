@@ -587,13 +587,22 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    struct hk_root_descriptor_table *root = &desc->root;
 
-   struct agx_ptr root_ptr = hk_pool_alloc(cmd, sizeof(*root), 8);
+   /* Compute prefix (wFK arm1b): everything compute shaders can reference
+    * except the dynamic-buffer tail, which the omarchy-stage users this arm
+    * targets do not employ. Graphics uploads are handled elsewhere and keep
+    * the full table. */
+   size_t upload_size = sizeof(*root);
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      upload_size = offsetof(struct hk_root_descriptor_table, dynamic_buffers);
+   }
+
+   struct agx_ptr root_ptr = hk_pool_alloc(cmd, upload_size, 8);
    if (!root_ptr.gpu)
       return 0;
 
    root->root_desc_addr = root_ptr.gpu;
 
-   memcpy(root_ptr.cpu, root, sizeof(*root));
+   memcpy(root_ptr.cpu, root, upload_size);
    return root_ptr.gpu;
 }
 
