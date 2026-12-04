@@ -100,7 +100,7 @@ rnd_imm(uint64_t *s)
    }
 }
 
-#define N_OPS 13
+#define N_OPS 14
 
 static const char *
 emit(uint64_t *s, agx_builder *b, unsigned op)
