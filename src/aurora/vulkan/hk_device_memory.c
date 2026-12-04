@@ -648,6 +648,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    const unsigned flags = hk_memory_type_flags(type, handle_types);
 
+   /* The cached DEVICE_LOCAL type's BOs carry AGX_BO_GPU_CACHED: their
+    * pages may live in the GPU-side cache where CPU stores do not snoop.
+    * External handles let another client CPU-write them, so they are
+    * refused on this type. */
+   const bool cached_binds =
+      pdev->cached_weights_type < pdev->mem_type_count &&
+      pAllocateInfo->memoryTypeIndex == pdev->cached_weights_type;
+   if (cached_binds && handle_types)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "cached DEVICE_LOCAL memory is not exportable");
+
    uint32_t alignment = 16384; /* Apple page size */
 
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
@@ -1161,6 +1172,11 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    const VkDeviceSize offset = pMemoryMapInfo->offset;
    const VkDeviceSize size = vk_device_memory_range(
       &mem->vk, pMemoryMapInfo->offset, pMemoryMapInfo->size);
+
+   /* A CPU store on a cached mapping never reaches the GPU-side cache. */
+   if (mem->bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "cached DEVICE_LOCAL memory is not host visible");
 
    void *fixed_addr = NULL;
    if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {

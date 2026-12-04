@@ -90,9 +90,15 @@ struct hk_physical_device {
    // TODO: add mapable VRAM heap if possible
    struct hk_heap_usage *heap_usage;
    struct hk_memory_heap mem_heaps[3];
-   VkMemoryType mem_types[3];
+   VkMemoryType mem_types[4];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
+
+   /* Index into mem_types of the pure DEVICE_LOCAL type whose BOs bind with
+    * DRM_ASAHI_BIND_CACHED, or UINT8_MAX when the kernel refuses the flag. */
+   uint8_t cached_weights_type;
+   uint64_t sysmem;
+   float sysmem_heap_percent;
 
    struct {
       simple_mtx_t lock;
