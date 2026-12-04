@@ -71,6 +71,10 @@ enum agx_dbg {
    AGX_DBG_VERIFY = BITFIELD_BIT(25),
    /* Vulkan: log compute packing and memory-alias scope decisions. */
    AGX_DBG_HKTRACE = BITFIELD_BIT(26),
+   /* Experiment: report DRM_ASAHI_FEATURE_COMPUTE_MATRIX on AGX3D as if the
+    * kernel had advertised it, so submissions set DRM_ASAHI_COMPUTE_USES_MATRIX
+    * and the kick header's matrix bit reaches the firmware. */
+   AGX_DBG_FORCE_CMAT = BITFIELD_BIT(27),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen

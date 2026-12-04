@@ -121,6 +121,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"verify",    AGX_DBG_VERIFY,   "Check cached launch programs against fresh ones"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    {"hktrace",   AGX_DBG_HKTRACE,  "Vulkan: log compute packing and memory-alias scope decisions"},
+   {"forcecmat", AGX_DBG_FORCE_CMAT, "AGX3D experiment: pretend the kernel advertised COMPUTE_MATRIX"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -1147,6 +1148,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
    dev->userptr_any_size = agx_check_userptr_any_size(dev);
 
    dev->chip = agx_chip_from_params(&dev->params);
+
+   if ((dev->debug & AGX_DBG_FORCE_CMAT) &&
+       agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3D) {
+      fprintf(stderr, "AGX forcecmat: reporting COMPUTE_MATRIX on AGX3D "
+                      "(experiment; kernel advertised features=0x%llx)\n",
+              (unsigned long long)dev->params.features);
+      dev->params.features |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX;
+   }
 
    /*
     * Recognition, shader codegen, descriptors and the command stream are
