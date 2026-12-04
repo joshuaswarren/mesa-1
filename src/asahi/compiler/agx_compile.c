@@ -8192,6 +8192,74 @@ agx_nir_lower_imul64_instr(nir_builder *b, nir_instr *instr, void *_)
 }
 
 static bool
+agx_nir_lower_i16_select_filter(const nir_instr *instr, const void *_)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.bit_size != 16)
+      return false;
+   switch (alu->op) {
+   case nir_op_bcsel:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_ineg:
+   case nir_op_iabs:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+agx_nir_lower_i16_select_instr(nir_builder *b, nir_instr *instr, void *_)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+   /* Widen the data sources to words, select there, and truncate back. The
+    * AGX3C packer refuses icmpsel writing a 16-bit register half, while the
+    * native G18G iseli32 form admits 16-bit comparands selecting a full
+    * word - which is exactly what the widened select lowers to. The same
+    * half-destination refusal hits the compare-selects that min/max lower
+    * to, so they get the same widening with the extension matching their
+    * signedness. */
+   if (alu->op == nir_op_bcsel)
+      return nir_u2u16(b, nir_bcsel(b, nir_ssa_for_alu_src(b, alu, 0),
+                                  nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1)),
+                                  nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 2))));
+
+   /* A widened signed reg:reg compare-select still has no grounded AGX3C
+    * encoding (the packer admits unsigned and immediate-arm forms). Emit the
+    * compare separately and select on its bool, which lowers to the admitted
+    * UEQ-vs-0 icmpsel. */
+   if (alu->op == nir_op_ineg)
+      return nir_u2u16(b, nir_ineg(b, nir_i2i32(b, nir_ssa_for_alu_src(b, alu, 0))));
+   if (alu->op == nir_op_iabs)
+      return nir_u2u16(b, nir_iabs(b, nir_i2i32(b, nir_ssa_for_alu_src(b, alu, 0))));
+
+   bool sext = alu->op == nir_op_imin || alu->op == nir_op_imax;
+   nir_def *x = sext ? nir_i2i32(b, nir_ssa_for_alu_src(b, alu, 0))
+                     : nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
+   nir_def *y = sext ? nir_i2i32(b, nir_ssa_for_alu_src(b, alu, 1))
+                     : nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *cond = sext ? nir_ilt(b, x, y) : nir_ult(b, x, y);
+   bool ismax = alu->op == nir_op_imax || alu->op == nir_op_umax;
+   return nir_u2u16(b, ismax ? nir_bcsel(b, cond, y, x)
+                             : nir_bcsel(b, cond, x, y));
+}
+
+static bool
+agx_nir_lower_i16_select(nir_shader *nir)
+{
+   return nir_shader_lower_instructions(
+      nir, agx_nir_lower_i16_select_filter, agx_nir_lower_i16_select_instr,
+      NULL);
+}
+
+static bool
 agx_nir_lower_imul64(nir_shader *nir)
 {
    return nir_shader_lower_instructions(
@@ -8510,7 +8578,7 @@ agx_nir_lower_g18_subgroups(nir_shader *nir)
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool state_store_encoding,
-                 bool discard_word, bool g18_scans,
+                 bool discard_word, bool g18_scans, bool agx3c,
                  uint16_t *preamble_size, uint8_t *ts_count, uint8_t *ss_count,
                  const struct agx_shader_key *dma_key,
                  struct agx_shader_info *dma_info)
@@ -8766,6 +8834,18 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       NIR_PASS(_, nir, agx_nir_avoid_square_overflow);
    NIR_PASS(_, nir, agx_nir_fold_pixel_coord);
    NIR_PASS(_, nir, agx_nir_fuse_selects);
+
+   /* The AGX3C packer refuses icmpsel writing a 16-bit register half (the
+    * G18G vkCreateComputePipelines -13 refusals behind omarchy-mlx issue
+    * 662). Widen every 16-bit select's data sources to words so the select
+    * lands in the native iseli32 form (16-bit comparands, word destination),
+    * and truncate back. The native half-destination form has no witness in
+    * the learned tables, so routing around it is the supported shape. Runs
+    * after agx_nir_fuse_selects so a fused compare-select is not re-formed
+    * from the decomposed compare + select pair. */
+   if (agx3c)
+      NIR_PASS(_, nir, agx_nir_lower_i16_select);
+
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -13112,6 +13192,7 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B,
       key->dev.encoding == AGX_ISA_ENCODING_AGX2, discard_word,
       key->dev.emit_agx3d,
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C,
       form_preamble ? &info->push_count : NULL,
       (form_preamble && key->promote_textures) ? &info->texture_state_count
                                               : NULL,
