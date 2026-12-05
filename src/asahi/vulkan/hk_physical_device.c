@@ -1204,6 +1204,9 @@ hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
 static bool
 hk_cached_binds_supported(struct agx_device *dev)
 {
+   if (!hk_cached_binds_probeable(dev))
+      return false;
+
    struct agx_va *va = agx_va_alloc(dev, 16384, 16384, 0, 0);
    if (!va)
       return false;

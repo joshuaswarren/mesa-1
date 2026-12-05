@@ -63,6 +63,31 @@ struct hk_physical_device {
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
                        VK_OBJECT_TYPE_PHYSICAL_DEVICE)
 
+/* Whether a cached-bind capability probe can run on this device. On
+ * virtio, agx_bo_bind only queues the bind request and returns the
+ * enqueue result, not the host kernel's verdict — the probe would
+ * advertise the cached type even when the host refuses
+ * DRM_ASAHI_BIND_CACHED, and agx_virtio_bo_alloc does not propagate
+ * AGX_BO_CACHED anyway. */
+static inline bool
+hk_cached_binds_probeable(const struct agx_device *dev)
+{
+   return !dev->is_virtio;
+}
+
+/* memoryTypeBits for a buffer created with external handle types: drop
+ * the cached DEVICE_LOCAL type, which refuses external handles at
+ * allocate time and would send device-local-first allocators to
+ * VK_ERROR_INVALID_EXTERNAL_HANDLE on a legal path. */
+static inline uint32_t
+hk_external_buffer_type_bits(const struct hk_physical_device *pdev,
+                             uint32_t type_bits)
+{
+   if (pdev->cached_weights_type != UINT8_MAX)
+      type_bits &= ~(1u << pdev->cached_weights_type);
+   return type_bits;
+}
+
 static inline struct hk_instance *
 hk_physical_device_instance(struct hk_physical_device *pdev)
 {

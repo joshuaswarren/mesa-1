@@ -184,10 +184,18 @@ hk_GetDeviceBufferMemoryRequirements(
       hk_device_physical(dev), pInfo->pCreateInfo->usage,
       pInfo->pCreateInfo->flags);
 
+   uint32_t type_bits = BITFIELD_MASK(pdev->mem_type_count);
+
+   const VkExternalMemoryBufferCreateInfo *external_info =
+      vk_find_struct_const(pInfo->pCreateInfo->pNext,
+                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   if (external_info != NULL && external_info->handleTypes != 0)
+      type_bits = hk_external_buffer_type_bits(pdev, type_bits);
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = type_bits,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
