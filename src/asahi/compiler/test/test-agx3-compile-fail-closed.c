@@ -2528,9 +2528,75 @@ check_uniform_alu_policy(void)
    return true;
 }
 
+/*
+ * G18G: a signed compare of two half registers that selects between two half
+ * values is a shape the G18G encoder refuses (encode_gpu1 in
+ * agx3_isel_core.c admits half-register comparands with a half result only
+ * for equality and unsigned less-than, and a signed narrow comparand never).
+ * agx_lower_agx3_g18g_half_icmpsel rewrites the refusing shape to the word
+ * form before register allocation, so the compile's only attempt packs.
+ * Compile as G18G (AGX3C, agx3d output) and require a binary.
+ */
+static bool
+check_g18g_half_icmpsel_case(bool ge, unsigned arms)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "G18G half compare-select");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *a = nir_load_global(&b, 1, 16, nir_imm_int64(&b, 0x1000),
+                                .align_mul = sizeof(uint16_t));
+   nir_def *c = nir_load_global(&b, 1, 16, nir_imm_int64(&b, 0x1002),
+                                .align_mul = sizeof(uint16_t));
+   nir_def *x = arms >= 1 ? nir_imm_intN_t(&b, 7, 16)
+                          : nir_load_global(&b, 1, 16,
+                                            nir_imm_int64(&b, 0x1004),
+                                            .align_mul = sizeof(uint16_t));
+   nir_def *y = arms >= 2 ? nir_imm_intN_t(&b, 9, 16)
+                          : nir_load_global(&b, 1, 16,
+                                            nir_imm_int64(&b, 0x1006),
+                                            .align_mul = sizeof(uint16_t));
+   nir_def *cmp = ge ? nir_ige(&b, a, c) : nir_ilt(&b, a, c);
+   nir_store_global(&b, nir_bcsel(&b, cmp, x, y), nir_imm_int64(&b, 0x2000),
+                    .align_mul = sizeof(uint16_t));
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {0};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   struct agx_shader_part part = {0};
+
+   const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+   const bool valid = compiled && part.binary && part.info.binary_size;
+   fprintf(stderr, "G18G half compare-select %s arms=%u: compiled=%u "
+           "valid=%u\n", ge ? "ige" : "ilt", arms, compiled, valid);
+   free(part.binary);
+   ralloc_free(b.shader);
+   return valid;
+}
+
+static bool
+check_g18g_half_icmpsel(void)
+{
+   bool ok = true;
+   for (unsigned ge = 0; ge < 2; ++ge)
+      for (unsigned arms = 0; arms < 3; ++arms)
+         ok &= check_g18g_half_icmpsel_case(ge, arms);
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--g18g-half-icmpsel-only")) {
+      const bool valid = check_g18g_half_icmpsel();
+      fprintf(stderr, "G18G half compare-select: %s\n",
+              valid ? "PASS" : "FAIL");
+      return valid ? 0 : 1;
+   }
+
    if (argc == 2 && !strcmp(argv[1], "--subgroup-multiply-only")) {
       const bool valid = check_subgroup_multiply_compute();
       fprintf(stderr, "G17P subgroup multiply compute: %s\n",
@@ -2878,6 +2944,9 @@ main(int argc, char **argv)
 
       ralloc_free(b.shader);
    }
+
+   if (!check_g18g_half_icmpsel())
+      return 1;
 
    glsl_type_singleton_decref();
 
