@@ -114,34 +114,38 @@ hk_hoist_loads_enabled(const struct hk_physical_device *pdev)
 }
 
 /* Pure SSA address-producer chain hoist alongside compute device loads: on by
- * default on G13C (M1 Max) and G14C (M2 Max), opt-in on other gen 13/14
- * variants with AGX_HOIST_ADDR=1, off everywhere with AGX_HOIST_ADDR=0.
- * Requires hoist_loads. Part of the compiler flags so toggling it never serves
- * a shader cached under the other setting.
+ * default on G13C (M1 Max), G13D (M1 Ultra), and G14C (M2 Max), opt-in on
+ * other gen 13/14 variants with AGX_HOIST_ADDR=1, off everywhere with
+ * AGX_HOIST_ADDR=0. Requires hoist_loads. Part of the compiler flags so
+ * toggling it never serves a shader cached under the other setting.
  */
 static bool
 hk_hoist_load_addrs_enabled(const struct hk_physical_device *pdev)
 {
    const unsigned gen = pdev->dev.params.gpu_generation;
+   const char variant = pdev->dev.params.gpu_variant;
    const bool default_on =
-      (gen == 13 || gen == 14) && pdev->dev.params.gpu_variant == 'C';
+      (gen == 13 && (variant == 'C' || variant == 'D')) ||
+      (gen == 14 && variant == 'C');
 
    return hk_hoist_loads_enabled(pdev) &&
           debug_get_bool_option("AGX_HOIST_ADDR", default_on);
 }
 
 /* Use-distance-aware compute scoreboard slot partitioning: on by default on
- * G13C (M1 Max) and G14C (M2 Max), opt-in on other gen 13/14 variants with
- * AGX_SMART_WAITS=1, off everywhere with AGX_SMART_WAITS=0. Part of the
- * compiler flags so toggling it never serves a shader cached under the other
- * setting.
+ * G13C (M1 Max), G13D (M1 Ultra), and G14C (M2 Max), opt-in on other gen 13/14
+ * variants with AGX_SMART_WAITS=1, off everywhere with AGX_SMART_WAITS=0. Part
+ * of the compiler flags so toggling it never serves a shader cached under the
+ * other setting.
  */
 static bool
 hk_smart_waits_enabled(const struct hk_physical_device *pdev)
 {
    const unsigned gen = pdev->dev.params.gpu_generation;
+   const char variant = pdev->dev.params.gpu_variant;
    const bool default_on =
-      (gen == 13 || gen == 14) && pdev->dev.params.gpu_variant == 'C';
+      (gen == 13 && (variant == 'C' || variant == 'D')) ||
+      (gen == 14 && variant == 'C');
 
    return (gen == 13 || gen == 14) &&
           debug_get_bool_option("AGX_SMART_WAITS", default_on);
