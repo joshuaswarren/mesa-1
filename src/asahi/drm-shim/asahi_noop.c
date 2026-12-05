@@ -84,8 +84,14 @@ asahi_ioctl_get_param(int fd, unsigned long request, void *arg)
 
    switch (gp->param_group) {
    case 0:
-      assert(gp->size == sizeof(struct drm_asahi_params_global));
-      memcpy((void *)gp->pointer, &params, gp->size);
+      /* The kernel writes min(user size, kernel struct size) and never
+       * touches bytes past its own struct, so a caller querying with an
+       * extended reply buffer sees the fields it knows and keeps its own
+       * (zero-initialised) tail. Mirror that here: asserting an exact
+       * size would abort such a query, and a full-size copy would read
+       * past the static params. */
+      memcpy((void *)gp->pointer, &params,
+             MIN2(gp->size, sizeof(params)));
       return 0;
 
    default:
