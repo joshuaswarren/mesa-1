@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "hk_gpu_waits.h"
 #include "hk_pack.h"
 #include "hk_private.h"
 #include "hk_sync.h"
@@ -88,11 +89,13 @@ struct hk_queue {
        * start stamp would latch. */
       uint64_t last_query_reset_point;
 
-      /* Latest timeline point covered by a queue barrier tail
-       * (queue->sync.tail), cleared to 0 once observed complete. Because
-       * queue->sync.tail holds monotonic ordinals that never reset to 0,
-       * tracking its timeline point lets leading TOP_OF_PIPE timestamps
-       * re-engage the fast path once the barrier's source work has finished. */
+      /* Latest timeline point of a submission that raised the part of the
+       * queue barrier tail (queue->sync.tail) a leading TOP_OF_PIPE
+       * timestamp is ordered after (stamp_tail() in hk_sync.c), cleared to 0
+       * once observed complete. Because queue->sync.tail holds monotonic
+       * ordinals that never reset to 0, tracking its timeline point lets
+       * leading TOP_OF_PIPE timestamps re-engage the fast path once the
+       * barrier's source work has finished. */
       uint64_t last_tail_point;
    } drm;
 
@@ -127,6 +130,12 @@ struct hk_queue {
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
+
+   /* sync as it was before the submission being built, restored when the
+    * kernel refuses it without taking any of it (hk_drm_submit_refusal()). */
+   struct hk_sync_queue sync_undo;
+   /* Reusable command payload buffer for DRM_IOCTL_ASAHI_SUBMIT. */
+   struct util_dynarray submit_payload;
 
    /* Reusable scratch for submit packing (hk_pack_runs()). */
    struct {
@@ -176,6 +185,11 @@ struct hk_queue {
        * the kicker has seen it complete. */
       uint64_t pending;
 
+      /* Active packed global-atomic submissions guarded against concurrent
+       * kick-queue activation (protected by the kicker's lock). */
+      unsigned packed_atomics_inflight;
+      uint64_t packed_atomics_point;
+
       /* Kicker thread only: the queue timeline value last seen, and when
        * the next kick is due if it stays there (0: not yet seen). */
       uint64_t seen;
@@ -209,6 +223,15 @@ struct hk_queue {
       uint64_t packed_atomic_point;
    } sib;
 };
+
+/* A timestamp carrier already waits for the entire prior command prefix.
+ * Only an SSTT flush prepends a command that does not name that prefix. */
+static inline bool
+hk_queue_submit_can_lower_gpu_waits(bool exact_ordinals, bool allow_gpu_waits,
+                                    bool replaced, bool flush_sstt)
+{
+   return exact_ordinals && allow_gpu_waits && !replaced && !flush_sstt;
+}
 
 static inline struct hk_device *
 hk_queue_device(struct hk_queue *queue)
@@ -266,7 +289,7 @@ hk_queue_note_signalled(struct hk_queue *queue, uint64_t point)
 static inline bool
 hk_queue_uses_cumulative_signals(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P ||
+   return agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL ||
           (dev->params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) != 0;
 }
 
@@ -280,6 +303,37 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 {
    return cumulative_signals && !chunk_timelines && signal_count > 0 &&
           (dev->params.features & DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS) != 0;
+}
+
+/* gpu_waits_token is what hk_gpu_waits_begin_submit() returned before the
+ * submit ioctl on the direct path; with forward it is unused. */
+static inline VkResult
+hk_queue_finish_submit_signals(
+   struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
+   uint64_t gpu_waits_token, VkResult result, bool binary_eligible,
+   uint64_t queue_point,
+   VkResult (*forward)(struct hk_device *, struct hk_queue *,
+                       struct vk_queue_submit *))
+{
+   /* With fallback transfers, this is where the payload becomes visible.
+    * The direct path began before the submit ioctl. */
+   if (forward) {
+      gpu_waits_token = 0;
+      if (result == VK_SUCCESS)
+         gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                     submit->signals);
+      else
+         hk_gpu_waits_forget_submit_signals(dev, submit->signal_count,
+                                           submit->signals);
+      const VkResult signal_result = forward(dev, queue, submit);
+      if (result == VK_SUCCESS)
+         result = signal_result;
+   }
+
+   hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
+                           submit->signals, result, binary_eligible,
+                           queue_point);
+   return result;
 }
 
 /* Whether a VkQueue should open sibling compute kernel queues to overlap

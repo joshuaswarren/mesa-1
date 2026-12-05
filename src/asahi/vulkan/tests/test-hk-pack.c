@@ -349,6 +349,69 @@ after_render(void)
    return c;
 }
 
+/* An M5 command that drives the intersector opens its SCS window for every
+ * launch in it (hk_m5_rt_window_threads()), so a member whose workgroups the
+ * window cannot hold never shares a packet with one that drives it. */
+static void
+test_m5_window(void)
+{
+   const enum agx_chip saved_chip = chip;
+   chip = AGX_CHIP_G17S;
+   const struct hk_pack_limits window = {.max_attachments = 16,
+                                         .overhead = 64,
+                                         .m5_window_threads = 768};
+   const struct hk_pack_limits no_window = {.max_attachments = 16,
+                                            .overhead = 64};
+   struct hk_pack_member members[4];
+   struct hk_pack_run runs[4];
+   unsigned packed;
+   size_t total;
+
+   struct hk_cmd_buffer *rq = plain(1), *big = plain(1), *fits = plain(1);
+   first_cs(rq)->m5_native_rq = true;
+   first_cs(rq)->m5_max_workgroup_threads = 32;
+   first_cs(big)->m5_max_workgroup_threads = 1024;
+   first_cs(fits)->m5_max_workgroup_threads = 768;
+   struct hk_queue *q = new_queue(false);
+
+   struct hk_cmd_buffer *rq_big[] = {rq, big};
+   hk_pack_describe_submit(members, device(), &q->sync, rq_big, 2, terminate,
+                           false);
+   T("M5 window: members are eligible", members[0].cs && members[1].cs);
+   T("M5 window: a workgroup past the window stays out of an intersector packet",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 0);
+   T("M5 window: without a window the same members pack",
+     hk_pack_plan(members, 2, &no_window, runs, &packed, &total) == 1 &&
+        runs[0].count == 2);
+
+   struct hk_cmd_buffer *big_rq[] = {big, rq};
+   hk_pack_describe_submit(members, device(), &q->sync, big_rq, 2, terminate,
+                           false);
+   T("M5 window: nor may an intersector member join it",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 0);
+
+   struct hk_cmd_buffer *rq_fits_big[] = {rq, fits, big};
+   hk_pack_describe_submit(members, device(), &q->sync, rq_fits_big, 3,
+                           terminate, false);
+   T("M5 window: a workgroup the window holds joins, the next one splits",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+
+   struct hk_cmd_buffer *fits_big[] = {fits, big};
+   hk_pack_describe_submit(members, device(), &q->sync, fits_big, 2, terminate,
+                           false);
+   T("M5 window: members that drive no intersector pack at any size",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 1 &&
+        runs[0].count == 2);
+
+   T("M5 window: the rule itself",
+     hk_m5_rt_window_holds(0, true, 1024) &&
+        hk_m5_rt_window_holds(768, false, 1024) &&
+        hk_m5_rt_window_holds(768, true, 768) &&
+        !hk_m5_rt_window_holds(768, true, 769));
+   chip = saved_chip;
+}
+
 static void
 test_plan(void)
 {
@@ -493,10 +556,10 @@ test_plan(void)
 static uint64_t
 wait_of(const struct hk_cs *cs, unsigned sq, uint64_t base, bool exact)
 {
-   const uint16_t b = cs->sync.barrier[sq];
+   const uint16_t b = cs->sync.resolved.barrier[sq];
    if (b != DRM_ASAHI_BARRIER_NONE)
       return base + b;
-   return exact ? cs->sync.prior[sq] : 0;
+   return exact ? cs->sync.resolved.prior[sq] : 0;
 }
 
 /* Packing follows the stream format and the kernel, not a list of measured
@@ -548,6 +611,97 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G14G;
    T("G14G: AGX2 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   dev->dev.chip = AGX_CHIP_G18G;
+   T("G18G: non-M5 HAL300 strong flush boundary",
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+
+   uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
+   const size_t g18_term_size =
+      hk_pack_cdm_terminate(AGX_CHIP_G18G, g18_term);
+   T("G18G terminate packs 4 bytes",
+     g18_term_size == AGX3_CDM_STREAM_TERMINATE_SIZE);
+   struct hk_cmd_buffer *g18_cmd = new_cmd();
+   struct hk_cs *g18_cs = add(g18_cmd, true);
+   uint8_t *g18_bytes =
+      test_alloc(64 + g18_term_size + HK_CS_SPACE_PADDING);
+   memcpy(g18_bytes + 64, g18_term, g18_term_size);
+   g18_cs->start = g18_bytes;
+   g18_cs->current = g18_bytes + 64 + g18_term_size;
+   g18_cs->end = (uint8_t *)g18_cs->current + HK_CS_SPACE_PADDING;
+   g18_cs->strong_flush_end = g18_bytes + 64;
+   g18_cs->stats.cmds = g18_cs->stats.calls = 1;
+   g18_cs->pack_dispatches = 1;
+   g18_cs->pack_threads = 64;
+   g18_cs->pack_static_work = 64 * 16;
+   util_dynarray_init(&g18_cs->imm_writes, NULL);
+   util_dynarray_init(&g18_cs->compute_resources, NULL);
+   T("G18G accepts unsealed strong-flush stream",
+     hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                        false) == g18_cs);
+   g18_cs->g18_dispatch_sealed = true;
+   T("G18G rejects sealed stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->g18_dispatch_sealed = false;
+   g18_cs->cdm_barrier_split = true;
+   T("G18G rejects cdm_barrier_split stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->cdm_barrier_split = false;
+   g18_cs->strong_flush_end = NULL;
+   T("G18G rejects stream without strong-flush tail",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+
+   /* G18G planner cap: 100 single-launch CBs split at HK_G18_BATCH_LAUNCHES
+    * (64) into a 64-member run and a 36-member run. */
+   {
+      const unsigned total_cbs = HK_G18_BATCH_LAUNCHES + 36u;
+      struct hk_pack_member *g18_members =
+         test_alloc(total_cbs * sizeof(*g18_members));
+      struct hk_pack_run *g18_runs =
+         test_alloc(total_cbs * sizeof(*g18_runs));
+      struct hk_cmd_buffer **g18_cmds =
+         test_alloc(total_cbs * sizeof(*g18_cmds));
+      for (unsigned i = 0; i < total_cbs; ++i) {
+         g18_cmds[i] = new_cmd();
+         struct hk_cs *mcs = add(g18_cmds[i], true);
+         uint8_t *mbuf = test_alloc(48 + g18_term_size + HK_CS_SPACE_PADDING);
+         memcpy(mbuf + 48, g18_term, g18_term_size);
+         mcs->start = mbuf;
+         mcs->current = mbuf + 48 + g18_term_size;
+         mcs->end = (uint8_t *)mcs->current + HK_CS_SPACE_PADDING;
+         mcs->strong_flush_end = mbuf + 48;
+         mcs->stats.cmds = mcs->stats.calls = 1;
+         mcs->pack_dispatches = 1;
+         mcs->pack_threads = 64;
+         mcs->pack_static_work = 64 * 16;
+         util_dynarray_init(&mcs->imm_writes, NULL);
+         util_dynarray_init(&mcs->compute_resources, NULL);
+      }
+      struct hk_sync_queue g18_q = {0};
+      const unsigned g18_elig = hk_pack_describe_submit(
+         g18_members, dev_with(AGX_CHIP_G18G, 0), &g18_q, g18_cmds, total_cbs,
+         g18_term, false);
+      const struct hk_pack_limits g18_limits = {
+         .max_attachments = UINT32_MAX,
+         .max_dispatches = HK_G18_BATCH_LAUNCHES,
+         .overhead = g18_term_size + HK_CS_SPACE_PADDING +
+                     AGX_CDM_STREAM_LINK_LENGTH,
+      };
+      unsigned g18_packed = 0;
+      size_t g18_total_bytes = 0;
+      const unsigned g18_run_count = hk_pack_plan(
+         g18_members, total_cbs, &g18_limits, g18_runs, &g18_packed,
+         &g18_total_bytes);
+      T("G18G packs 100 CBs into 64 + 36 under HK_G18_BATCH_LAUNCHES",
+        g18_elig == total_cbs && g18_run_count == 2 &&
+           g18_packed == total_cbs &&
+           g18_runs[0].first == 0 &&
+           g18_runs[0].count == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[1].first == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[1].count == 36u);
+   }
 
    uint8_t agx2_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t agx2_term_size =
@@ -799,7 +953,7 @@ test_dependencies(bool exact)
    struct hk_cmd_buffer *a_submit[] = {packet, later};
    T(N("(a) resolves"), resolve(q, a_submit, 2));
    T(N("(a) a later command buffer waits for the packet"),
-     cs->sync.index == 1 && wait_of(later_cs, HK_SYNC_CDM, 0, exact) == 1);
+     cs->sync.resolved.index == 1 && wait_of(later_cs, HK_SYNC_CDM, 0, exact) == 1);
 
    /* The same tail through the queue's persisted tail (exact mode: the G16
     * kernel advertises exact priors). */
@@ -836,7 +990,7 @@ test_dependencies(bool exact)
    struct hk_cmd_buffer *b_submit[] = {packet, later};
    T(N("(b) resolves"), resolve(q, b_submit, 2));
    T(N("(b) a later command buffer waits for the packet"),
-     wait_of(later_cs, HK_SYNC_CDM, 0, exact) == cs->sync.index);
+     wait_of(later_cs, HK_SYNC_CDM, 0, exact) == cs->sync.resolved.index);
 
    /* (c) A member's render wait reaches the packet's barrier: after a
     * render, the first member waits for it and the next joins. */
@@ -866,7 +1020,7 @@ test_dependencies(bool exact)
    struct hk_cmd_buffer *d_submit[] = {packet, d_render};
    T(N("(d) resolves"), resolve(new_queue(exact), d_submit, 2));
    T(N("(d) a render after the packet waits for the packet's index"),
-     wait_of(d_render_cs, HK_SYNC_CDM, 0, exact) == cs->sync.index);
+     wait_of(d_render_cs, HK_SYNC_CDM, 0, exact) == cs->sync.resolved.index);
 
    /* The last member's tail is for later command buffers only. */
    struct hk_cmd_buffer *e_last = plain(1);
@@ -1019,15 +1173,15 @@ rr_one(unsigned seed, bool exact)
    for (unsigned i = 0; i < n; ++i) {
       struct hk_cs *u = first_cs(U[i]);
       if (u->type == HK_CS_CDM)
-         cdm_cb[u->sync.index] = i, u_cdm = MAX2(u_cdm, u->sync.index);
+         cdm_cb[u->sync.resolved.index] = i, u_cdm = MAX2(u_cdm, u->sync.resolved.index);
    }
    for (unsigned e = 0; e < m_count; ++e) {
       struct hk_cs *l = first_cs(L[e]);
       if (l->type == HK_CS_CDM)
-         p_cdm = MAX2(p_cdm, l->sync.index);
+         p_cdm = MAX2(p_cdm, l->sync.resolved.index);
    }
-#define PIDX(i) (run_of[i] >= 0 ? pcs[run_of[i]]->sync.index                  \
-                                : first_cs(P[i])->sync.index)
+#define PIDX(i) (run_of[i] >= 0 ? pcs[run_of[i]]->sync.resolved.index                  \
+                                : first_cs(P[i])->sync.resolved.index)
 
    for (unsigned i = 0; i < n; ++i) {
       struct hk_cs *su = first_cs(U[i]);
@@ -1105,10 +1259,10 @@ test_random(void)
 static uint64_t
 wait_hist(const struct hk_cs *cs, unsigned sq, uint64_t base, bool exact)
 {
-   const uint16_t b = cs->sync.barrier[sq];
+   const uint16_t b = cs->sync.resolved.barrier[sq];
    if (b != DRM_ASAHI_BARRIER_NONE)
       return exact ? base + b : (uint64_t)b + 1; /* legacy 0: earlier ioctls */
-   return exact ? cs->sync.prior[sq] : 0;
+   return exact ? cs->sync.resolved.prior[sq] : 0;
 }
 
 static const uint8_t RKIND[] = {0, 0, HK_SYNC_XFER, HK_SYNC_COMPUTE};
@@ -1334,8 +1488,10 @@ test_packet_reuse(bool negctl)
 
    /* Fill unused graphics tails with a sentinel to verify hk_pack_init_packet
     * does not touch them. */
+   const size_t cs_gfx_tail_len =
+      offsetof(struct hk_cs, compute_attachments) - offsetof(struct hk_cs, tib);
    memset(&cmd->state.gfx, 0x5a, sizeof(cmd->state.gfx));
-   memset(&cs->tib, 0x5a, sizeof(*cs) - offsetof(struct hk_cs, tib));
+   memset(&cs->tib, 0x5a, cs_gfx_tail_len);
 
    /* First submission populates CDM state, sync state, and both dynarrays. */
    hk_pack_init_packet(cmd, cs, dev, buf1, 0x10000, sizeof(buf1), false);
@@ -1400,7 +1556,7 @@ test_packet_reuse(bool negctl)
    }
    bool cs_tail_untouched = true;
    const uint8_t *tail_bytes = (const uint8_t *)&cs->tib;
-   for (size_t i = 0; i < sizeof(*cs) - offsetof(struct hk_cs, tib); ++i) {
+   for (size_t i = 0; i < cs_gfx_tail_len; ++i) {
       if (tail_bytes[i] != 0x5a) {
          cs_tail_untouched = false;
          break;
@@ -1425,13 +1581,13 @@ test_span_pool_policy(void)
    struct agx_device g17s = {.chip = AGX_CHIP_G17S, .is_virtio = false};
    struct agx_device g13g = {.chip = AGX_CHIP_G13G, .is_virtio = false};
 
-   T("non-virtio chips cache up to 256 main/root/ioto/vdm spans",
+   T("non-virtio chips cache up to 256 main/root/usc/ioto/vdm spans",
      hk_cmd_pool_span_cache_max(&g17p, HK_CMD_BO_MAIN) ==
         HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_span_cache_max(&g17p, HK_CMD_BO_ROOT) ==
            HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_span_cache_max(&g17p, HK_CMD_BO_USC) ==
-           HK_CMD_POOL_BO_MAX &&
+           HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_ioto_span_cache_max(&g17p) ==
            HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_vdm_span_cache_max(&g17p) ==
@@ -1454,6 +1610,8 @@ test_span_pool_policy(void)
      hk_cmd_pool_span_cache_max(&g17p_virtio, HK_CMD_BO_MAIN) ==
         HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_span_cache_max(&g17p_virtio, HK_CMD_BO_ROOT) ==
+           HK_CMD_POOL_BO_MAX &&
+        hk_cmd_pool_span_cache_max(&g17p_virtio, HK_CMD_BO_USC) ==
            HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_ioto_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_vdm_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX);
@@ -1543,6 +1701,8 @@ test_compute_pair_stream_safety(void)
 
    cs = base; cs.g18_dispatch_sealed = true;
    T("compute_pair rejects g18_dispatch_sealed", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.cdm_barrier_split = true;
+   T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));
@@ -2285,6 +2445,7 @@ main(int argc, char **argv)
    test_atomics_choice();
    test_rejections();
    test_m5_tails();
+   test_m5_window();
    test_plan();
    test_m5_barrier_chain();
    test_dependencies(false);
@@ -2395,6 +2556,89 @@ main(int argc, char **argv)
       plan_on(cbs, 2, 0, false, runs, &rc);
       T("two bounded looping members pack into one packet",
         rc == 1 && runs[0].count == 2);
+
+      /* General dispatch-time loop-bound ops (push constants, grid dims,
+       * ceil-div, div-const, log2+1, i32 overflow assertions). */
+      {
+         struct hk_pack_loop_bound dlb = {
+            .valid = true,
+            .count = 6,
+            .ops = {
+               [0] = { .kind = HK_PACK_LOOP_OP_PUSH_I32_POS, .imm = 0 },
+               [1] = { .kind = HK_PACK_LOOP_OP_GRID_GROUPS, .imm = 0 },
+               [2] = { .kind = HK_PACK_LOOP_OP_CONST, .imm = 32 },
+               [3] = { .kind = HK_PACK_LOOP_OP_MUL, .lhs = 1, .rhs = 2 },
+               [4] = { .kind = HK_PACK_LOOP_OP_CEIL_DIV_I32, .lhs = 0, .rhs = 3 },
+               [5] = { .kind = HK_PACK_LOOP_OP_ADD, .lhs = 4, .rhs = 2 },
+            },
+         };
+         int32_t push[4] = { 1000, 113, 0, 0 };
+         uint32_t grid[3] = { 10, 1, 1 };
+         uint64_t out = 0;
+         /* ceil(1000 / 320) + 32 = 4 + 32 = 36 */
+         T("dispatch eval push i32 + grid groups ceil_div",
+           hk_pack_eval_loop_bound_dispatch(&dlb, NULL, push, sizeof(push), grid, &out) &&
+           out == 36);
+         /* Negative push -> clamped to 0 for PUSH_I32_POS -> 0 + 32 = 32 */
+         push[0] = -50;
+         T("dispatch eval PUSH_I32_POS clamps negative to 0",
+           hk_pack_eval_loop_bound_dispatch(&dlb, NULL, push, sizeof(push), grid, &out) &&
+           out == 32);
+         /* Wrap hazard: lim + step > INT32_MAX fails closed */
+         push[0] = INT32_MAX - 100;
+         T("dispatch eval CEIL_DIV_I32 fails closed on 32-bit wrap hazard",
+           !hk_pack_eval_loop_bound_dispatch(&dlb, NULL, push, sizeof(push), grid, &out));
+         /* Zero step fails closed */
+         push[0] = 100;
+         grid[0] = 0;
+         T("dispatch eval CEIL_DIV_I32 fails closed on zero step",
+           !hk_pack_eval_loop_bound_dispatch(&dlb, NULL, push, sizeof(push), grid, &out));
+         /* Out-of-bounds push offset fails closed */
+         grid[0] = 10;
+         T("dispatch eval fails closed when push buffer is too small",
+           !hk_pack_eval_loop_bound_dispatch(&dlb, NULL, push, 2, grid, &out));
+
+         /* PUSH_I32_NONNEG + DIV_CONST + LOG2_PLUS1 + ASSERT_I32 */
+         struct hk_pack_loop_bound slb = {
+            .valid = true,
+            .count = 6,
+            .ops = {
+               [0] = { .kind = HK_PACK_LOOP_OP_PUSH_I32_NONNEG, .imm = 4 },
+               [1] = { .kind = HK_PACK_LOOP_OP_DIV_CONST, .lhs = 0, .imm = 2 },
+               [2] = { .kind = HK_PACK_LOOP_OP_ASSERT_I32, .lhs = 1 },
+               [3] = { .kind = HK_PACK_LOOP_OP_LOG2_PLUS1, .lhs = 1 },
+               [4] = { .kind = HK_PACK_LOOP_OP_ADD, .lhs = 3, .rhs = 2 },
+               [5] = { .kind = HK_PACK_LOOP_OP_ADD, .lhs = 4, .rhs = 1 },
+            },
+         };
+         /* push[1]=113 -> div 2 = 56, log2(56)+1 = 6, + 56 = 62 */
+         T("dispatch eval PUSH_I32_NONNEG + DIV_CONST + LOG2_PLUS1 + ASSERT_I32",
+           hk_pack_eval_loop_bound_dispatch(&slb, NULL, push, sizeof(push), grid, &out) &&
+           out == 62);
+         /* Negative push fails closed on PUSH_I32_NONNEG */
+         push[1] = -1;
+         T("dispatch eval PUSH_I32_NONNEG fails closed on negative input",
+           !hk_pack_eval_loop_bound_dispatch(&slb, NULL, push, sizeof(push), grid, &out));
+
+         /* Unsigned wrap hazard on CEIL_DIV_U32 */
+         struct hk_pack_loop_bound ulb = {
+            .valid = true,
+            .count = 3,
+            .ops = {
+               [0] = { .kind = HK_PACK_LOOP_OP_PUSH_U32, .imm = 0 },
+               [1] = { .kind = HK_PACK_LOOP_OP_CONST, .imm = 32 },
+               [2] = { .kind = HK_PACK_LOOP_OP_CEIL_DIV_U32, .lhs = 0, .rhs = 1 },
+            },
+         };
+         uint32_t upush[2] = { UINT32_MAX - 10u, 0 };
+         T("dispatch eval CEIL_DIV_U32 fails closed on uint32 wrap hazard",
+           !hk_pack_eval_loop_bound_dispatch(&ulb, NULL, upush, sizeof(upush), grid, &out));
+         upush[0] = 65u;
+         T("dispatch eval CEIL_DIV_U32 computes exact ceil",
+           hk_pack_eval_loop_bound_dispatch(&ulb, NULL, upush, sizeof(upush), grid, &out) &&
+           out == 3);
+      }
+
 
       /* Core-count-scaled static-work budget (1x at <=20, 2x at 40, 4x at >=80). */
       T("work budget stays 1x for <=20 cores",

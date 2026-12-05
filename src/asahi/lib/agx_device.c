@@ -410,7 +410,7 @@ agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo, uint32_t *handle)
 
 static struct agx_bo *
 agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
-             enum agx_bo_flags flags)
+             enum agx_bo_flags flags, struct agx_va *va)
 {
    struct agx_bo *bo;
    unsigned handle = 0;
@@ -431,6 +431,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gem_create);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_GEM_CREATE failed: %m\n");
+      agx_va_free(dev, va, false);
       return NULL;
    }
 
@@ -452,7 +453,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
 
    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = agx_va_alloc(dev, size, bo->align, va_flags, 0);
+   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
@@ -1058,6 +1059,7 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
    if (initialized & AGX_INIT_HEAPS) {
       util_vma_heap_finish(&dev->usc_heap);
       util_vma_heap_finish(&dev->main_heap);
+      simple_mtx_destroy(&dev->usc_vma_lock);
       simple_mtx_destroy(&dev->vma_lock);
    }
    if (initialized & AGX_INIT_BO_MAP) {
@@ -1502,6 +1504,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    dev->main_heap_size = user_size;
 
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
    util_vma_heap_init(&dev->main_heap, user_start, user_size);
    util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);
    initialized |= AGX_INIT_HEAPS;
@@ -1682,10 +1685,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    if (agx_chip_agx3_path(dev->chip)) {
       const size_t usc_base_size = AIL_PAGESIZE;
 
-      simple_mtx_lock(&dev->vma_lock);
+      simple_mtx_lock(&dev->usc_vma_lock);
       bool reserved = util_vma_heap_alloc_addr(&dev->usc_heap, dev->shader_base,
                                                usc_base_size + dev->guard_size);
-      simple_mtx_unlock(&dev->vma_lock);
+      simple_mtx_unlock(&dev->usc_vma_lock);
 
       if (!reserved) {
          fprintf(stderr, "Failed to reserve the USC window base page\n");

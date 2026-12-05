@@ -23,10 +23,12 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    out += draw * words;
    in += draw * stride_el;
 
-   /* Copy enabled draws, zero predicated draws. */
-   for (uint i = 0; i < words; ++i) {
-      out[i] = enabled ? in[i] : 0;
-   }
+   /* Vulkan strides only guarantee dword alignment, including for the
+    * fifth indexed-draw word. The vector builtins require scalar alignment. */
+   uint4 command = enabled ? vload4(0, in) : (uint4)(0);
+   vstore4(command, 0, out);
+   if (indexed__2)
+      out[4] = enabled ? in[4] : 0;
 }
 
 /*
@@ -412,27 +414,21 @@ libagx_draw_without_adj(global VkDrawIndirectCommand *out,
  * A workgroup repairs one draw; the batch entry point assigns independent
  * records to workgroups, retaining a single publication barrier at the end.
  */
-static void
-libagx_draw_robust_index_impl(
-   global uint32_t *vdm, global struct poly_heap *heap,
-   global uint32_t *printf_buffer,
-   constant VkDrawIndexedIndirectCommand *cmd, uint64_t in_buf_ptr,
-   uint64_t in_buf_range_B, ushort restart, uint32_t restart_index,
-   enum agx_chip chip, enum agx_primitive topology,
-   uint32_t draw_state_context_offset,
-   uint32_t render_state_emitted, uint64_t empty_draw_jump,
-   enum agx_index_size index_size__3)
+static struct agx_draw
+libagx_resolve_robust_index(
+   global struct poly_heap *heap, global uint32_t *printf_buffer,
+   constant VkDrawIndexedIndirectCommand *cmd, uint2 counts, uint64_t in_buf_ptr,
+   uint64_t in_buf_range_B, ushort restart, enum agx_primitive topology,
+   enum agx_index_size index_size, uint tid)
 {
-   uint tid = get_sub_group_local_id();
    bool first = tid == 0;
-   enum agx_index_size index_size = index_size__3;
-
+   uint first_index = cmd->firstIndex;
    struct agx_draw draw = agx_draw_indexed(
-      cmd->indexCount, cmd->instanceCount, cmd->firstIndex, cmd->vertexOffset,
-      cmd->firstInstance, in_buf_ptr, in_buf_range_B, index_size, restart);
+      counts.x, counts.y, first_index, 0, 0, in_buf_ptr, in_buf_range_B,
+      index_size, restart);
 
    uint in_size_el =
-      agx_robust_index_available(cmd->firstIndex, in_buf_range_B, index_size);
+      agx_robust_index_available(first_index, in_buf_range_B, index_size);
    if (in_size_el == 0) {
       /* If the entire draw is out-of-bounds, skip it. We handle this specially
        * for both performance and to avoid integer wrapping issues in the main
@@ -441,7 +437,7 @@ libagx_draw_robust_index_impl(
       draw.index_buffer = AGX_ZERO_PAGE_ADDRESS;
       draw.index_buffer_range_B = 4;
       draw.start = 0;
-   } else if (cmd->instanceCount != 0 && cmd->indexCount > in_size_el) {
+   } else if (counts.y != 0 && counts.x > in_size_el) {
       uint64_t start_B = (uint64_t)draw.start << draw.index_size;
       constant void *in_buf =
          (constant void *)(draw.index_buffer + start_B);
@@ -462,26 +458,26 @@ libagx_draw_robust_index_impl(
       /* Reserve only a representable span. Failed reservations leave bottom
        * unchanged, so parallel draws cannot reuse a successful allocation. */
       uint padded_offs = 0xffffffffu;
-      if (first && size_valid) {
+      if (first && size_valid && poly_heap_large_admission_open(heap)) {
          /* Failed parallel allocations must not wrap bottom and reuse a
           * successful draw's storage. Reserve only while the whole span fits. */
          volatile global atomic_uint *bottom =
             (volatile global atomic_uint *)(&heap->bottom);
          uint offset = atomic_load(bottom);
-         while (poly_heap_allocation_fits(offset, alloc_size_B, heap->size)) {
-            if (atomic_compare_exchange_weak(bottom, &offset,
-                                             offset + alloc_size_B)) {
-               padded_offs = offset;
+         uint units = alloc_size_B / POLY_HEAP_UNIT_B;
+         uint capacity = heap->size / POLY_HEAP_UNIT_B;
+         while (poly_heap_allocation_fits(offset, units, capacity)) {
+            if (atomic_compare_exchange_weak(bottom, &offset, offset + units)) {
+               padded_offs = offset * POLY_HEAP_UNIT_B;
                break;
             }
          }
       }
 
       padded_offs = sub_group_broadcast(padded_offs, 0);
-      bool allocated =
-         size_valid &&
-         poly_heap_allocation_fits(padded_offs, alloc_size_B, heap->size);
-      if (!allocated) {
+      /* The winning reservation already proved that the full byte range
+       * fits. A unit-aligned offset cannot equal the failure sentinel. */
+      if (padded_offs == 0xffffffffu) {
          /* Match nir_lower_printf's abort word. The address is a runtime
           * argument, never embedded in cached code. vk_check_printf_status()
           * turns this sticky execution failure into VK_ERROR_DEVICE_LOST.
@@ -506,7 +502,29 @@ libagx_draw_robust_index_impl(
       }
    }
 
-   if (first) {
+   return draw;
+}
+
+static void
+libagx_draw_robust_index_impl(global uint32_t *vdm, global struct poly_heap *heap,
+                         global uint32_t *printf_buffer,
+                         constant VkDrawIndexedIndirectCommand *cmd,
+                         uint64_t in_buf_ptr, uint64_t in_buf_range_B,
+                         ushort restart, uint32_t restart_index,
+                         enum agx_chip chip, enum agx_primitive topology,
+                         uint32_t draw_state_context_offset,
+                         uint32_t render_state_emitted,
+                         uint64_t empty_draw_jump,
+                         enum agx_index_size index_size__3)
+{
+   uint tid = get_sub_group_local_id();
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+   struct agx_draw draw = libagx_resolve_robust_index(
+      heap, printf_buffer, cmd, counts, in_buf_ptr, in_buf_range_B, restart,
+      topology, index_size__3, tid);
+   if (tid == 0) {
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
       agx_vdm_draw_robust_index(vdm, chip, draw, topology, restart_index,
                                 draw_state_context_offset,
                                 render_state_emitted != 0, empty_draw_jump);
@@ -543,17 +561,23 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
                                uint32_t batch_count)
 {
    uint g = get_group_id(0);
-   constant struct libagx_robust_index_draw *draw = draws + g;
-   uint64_t empty_draw_jump =
-      get_sub_group_local_id() == 0
-         ? libagx_robust_index_coalesce_empty_jump(draws, g, batch_count, chip)
-         : 0;
-   libagx_draw_robust_index_impl(
-      (global uint32_t *)draw->vdm, heap, printf_buffer,
-      (constant VkDrawIndexedIndirectCommand *)draw->command, in_buf_ptr,
-      in_buf_range_B, restart, restart_index, chip, topology,
-      draw->draw_state_offset, draw->render_state_emitted, empty_draw_jump,
-      index_size__3);
+   uint tid = get_sub_group_local_id();
+   constant struct libagx_robust_index_draw *job = draws + g;
+   constant VkDrawIndexedIndirectCommand *cmd =
+      (constant VkDrawIndexedIndirectCommand *)job->command;
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+   struct agx_draw draw = libagx_resolve_robust_index(
+      heap, printf_buffer, cmd, counts, in_buf_ptr, in_buf_range_B, restart,
+      topology, index_size__3, tid);
+   if (tid == 0) {
+      uint64_t jump = libagx_robust_index_coalesce_empty_jump(
+         draws, g, batch_count, chip, counts.x == 0 || counts.y == 0);
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
+      agx_vdm_draw_robust_index((global uint32_t *)job->vdm, chip, draw,
+                                topology, restart_index, job->draw_state_offset,
+                                job->render_state_emitted != 0, jump);
+   }
 }
 
 /*
@@ -631,7 +655,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       libagx_trace_rays_group_count(width, height, local_size_x_log2);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    for (uint32_t k = 0; k < kernel_count; ++k) {
       const bool run = handles[k] == selected;
@@ -684,7 +709,8 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    const uint32_t groups_y = groups_xy.y;
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    uint32_t chosen = kernel_count;
    for (uint32_t k = 0; k < kernel_count; ++k) {

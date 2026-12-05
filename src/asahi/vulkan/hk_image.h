@@ -278,7 +278,7 @@ hk_agx2_packed_float_copy(enum agx_chip chip, VkFormat format)
 static inline bool
 hk_eot_r11g11b10_own_class(const struct agx_device *dev)
 {
-   return agx_chip_native_hal200(dev->chip);
+   return agx_chip_native_agx3(dev->chip);
 }
 
 /* The format an end-of-tile PBE stores a target through. */
@@ -344,7 +344,7 @@ bool hk_can_compress_format(const struct agx_device *dev, VkFormat format);
 /* DRM_FORMAT_MOD_APPLE_INTERCHANGE: single-level, single-layer,
  * single-sample 2D colour images of the 32-bit 8-bit and 10-bit RGB/RGBA
  * formats the display coprocessor scans out, gated by
- * AGX_CAP_GEN9_2D_COMPRESSION. pNext may be NULL (format queries). */
+ * AGX_CAP_GEN9_INTERCHANGE. pNext may be NULL (format queries). */
 bool hk_interchange_format(const struct agx_device *dev, VkFormat format);
 
 struct hk_cmd_buffer;
