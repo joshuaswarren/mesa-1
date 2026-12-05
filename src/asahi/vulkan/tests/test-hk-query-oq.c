@@ -209,6 +209,14 @@ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
    return false;
 }
 
+/* No memory aliases here, so no barrier needs a patch site. */
+void
+hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+}
+
 bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)
@@ -244,7 +252,6 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    abort();
 }
 
-/* The resolver reads only the chip from the device. */
 static enum agx_chip test_chip = AGX_CHIP_G17P;
 
 static struct hk_cmd_buffer *
@@ -847,7 +854,7 @@ test_order(void)
         dispatched[0].cs == p[0]);
 }
 
-/* The other native AGX3 chips keep recording order: while an earlier stream is
+/* Legacy G15 keeps recording order: while an earlier stream is
  * judged, the later deferred stream still waits on its later render. */
 static void
 test_order_forward(void)
@@ -869,23 +876,34 @@ test_order_forward(void)
    test_chip = AGX_CHIP_G17P;
 }
 
-/* Native HAL200 (G16G/G17P) and M5 (G17G/G17S/G17C) runtimes publish render
- * timestamps at full retirement. G15 firmware writes the vertex-end slot when
- * tiling finishes, before the fragment work writes the counts: such a stamp is
- * not availability. */
 static void
 test_stamp_chips(void)
 {
-   T("chips: native HAL200, M5, and G18G renders carry availability",
-     hk_oq_render_stamps_supported(AGX_CHIP_G16G) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G17P) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G17G) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G17S) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G18G));
-   T("chips: G15 renders keep the queued store",
-     !hk_oq_render_stamps_supported(AGX_CHIP_G15G) &&
-        !hk_oq_render_stamps_supported(AGX_CHIP_G15S) &&
-        !hk_oq_render_stamps_supported(AGX_CHIP_G15C));
+   struct agx_device *dev = &hk_cmd_buffer_device(new_cmd())->dev;
+   const enum agx_chip always[] = {
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(always); ++i) {
+      dev->chip = always[i];
+      T("retirement stamps without a feature bit",
+        hk_oq_render_stamps_supported(dev));
+   }
+
+   const enum agx_chip g15[] = {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C};
+   for (unsigned i = 0; i < ARRAY_SIZE(g15); ++i) {
+      dev->chip = g15[i];
+      dev->params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      T("legacy G15 keeps the queued store",
+        !hk_oq_render_stamps_supported(dev));
+      dev->params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      T("native G15 with bit 30 uses retirement stamps",
+        hk_oq_render_stamps_supported(dev));
+   }
+
+   dev->chip = AGX_CHIP_G14G;
+   T("the feature alone cannot enable stamps",
+     !hk_oq_render_stamps_supported(dev));
 }
 
 static void
@@ -1115,11 +1133,11 @@ test_oq_post_gfx_stamp_kind(void)
    T("cross-CB resolve succeeds",
      hk_sync_resolve_submit(&q, cbs, ARRAY_SIZE(cbs), false, false, 0, NULL));
    T("cross-CB render waits on ra, not post_a",
-     rb->sync.barrier[HK_SYNC_VDM] == ra->sync.index &&
-        rb->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-        rb->sync.prior[HK_SYNC_CDM] == 0);
+     rb->sync.resolved.barrier[HK_SYNC_VDM] == ra->sync.resolved.index &&
+        rb->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        rb->sync.resolved.prior[HK_SYNC_CDM] == 0);
    T("cross-CB query command waits on post_a",
-     copy_c->sync.barrier[HK_SYNC_CDM] == post_a->sync.index);
+     copy_c->sync.resolved.barrier[HK_SYNC_CDM] == post_a->sync.resolved.index);
 }
 
 static void
@@ -1213,17 +1231,20 @@ test_event_retirement_stamping(void)
               sizeof(struct hk_query_access_range));
    }
 
-   /* 2. Compute followed by vkCmdSetEvent2 on G17P: event rides on compute
-    *    ts.end, ends the compute stream, and does not set untracked query
-    *    access on the compute stream. */
-   {
+   /* 2. Compute followed by vkCmdSetEvent2 on G17P. The open compute stream
+    *    takes the status store itself: no stream of its own and no
+    *    retirement stamp, which the kernel would publish on the host only
+    *    once the command retired. A closed stream carries the event on its
+    *    ts.end and does not set untracked query access. */
+   for (unsigned open = 0; open < 2; ++open) {
       test_chip = AGX_CHIP_G17P;
       struct hk_cmd_buffer *cmd = new_cmd();
       hk_cmd_buffer_device(cmd)->dev.params.features |=
          DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       struct hk_cs *c1 = add(cmd, true);
       c1->stats.cmds = 1;
-      cmd->current_cs.cs = c1;
+      if (open)
+         cmd->current_cs.cs = c1;
       uint64_t status = 0;
       struct agx_va va = {.addr = 0x40000};
       struct agx_bo bo = {.va = &va};
@@ -1247,10 +1268,18 @@ test_event_retirement_stamping(void)
       hk_CmdSetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
                       &info);
 
-      T("stamped compute SetEvent attaches to ts.end and closes stream",
-        last_cs(cmd) == c1 && cmd->current_cs.cs == NULL &&
-           c1->timestamp.end.handle == 77 && c1->timestamp.end.offset_B == 24 &&
-           !c1->query_access_untracked);
+      if (open) {
+         T("compute SetEvent stores the status in the open stream",
+           nstreams(cmd) == 1 && cmd->current_cs.cs == c1 &&
+              c1->stats.cmds == 2 && !c1->timestamp.end.handle &&
+              c1->query_access_untracked);
+         continue;
+      }
+
+      T("stamped compute SetEvent attaches to a closed stream's ts.end",
+        nstreams(cmd) == 1 && cmd->current_cs.cs == NULL &&
+           c1->stats.cmds == 1 && c1->timestamp.end.handle == 77 &&
+           c1->timestamp.end.offset_B == 24 && !c1->query_access_untracked);
 
       /* WaitEvents2 on the stamped event waits on c1 and notes its range. */
       const VkEvent eh = hk_event_to_handle(&event);
@@ -1391,11 +1420,13 @@ ts_query(uint32_t q)
  * clear the word before the copy read it. vkCmdCopyQueryPoolResults records
  * into a query stream (hk_query_command_cs()) that waits for the whole
  * prefix, query resets included, so the timestamp after the event is
- * otherwise covered by that stream's end stamp (stamp_covered()). */
+ * otherwise covered by that stream's end stamp (stamp_covered()). The query
+ * stream is closed before the event, which an open stream would instead
+ * store itself (hk_sync_stamp_event()). */
 static void
 test_event_stamp_not_copied(void)
 {
-   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17G};
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned exact = 0; exact < 2; ++exact) {
          /* 0: as recorded on a kernel that publishes stamps on the host;
@@ -1444,6 +1475,7 @@ test_event_stamp_not_copied(void)
                continue;
             }
 
+            hk_cmd_buffer_end_compute(cmd);
             set_event(cmd, &event, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             T("event rides on the query copy stream's end stamp",
               copy->timestamp.end.handle == 61 && !copy->timestamp.end.addr);
@@ -1586,24 +1618,29 @@ test_event_after_render_query(void)
  * sib_earlier). Submission A's long dispatch ran on a sibling; submission B
  * records an independent dispatch and sets the event after it. The event rides
  * on that dispatch's end stamp, which must keep naming A's dispatch: unlike a
- * timestamp, an event carrier keeps the same-CDM dependency. */
+ * timestamp, an event carrier keeps the same-CDM dependency. While the
+ * dispatch's stream is open, the stream takes the status store instead, under
+ * the same dependency. */
 static void
 test_event_carrier_keeps_prior_submission(void)
 {
-   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17G};
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
    const unsigned compute_k = util_logbase2(HK_SYNC_COMPUTE);
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      for (unsigned render = 0; render < 2; ++render) {
+      /* 0: a closed dispatch stream, 1: a render, 2: the open dispatch
+       * stream, which takes the status store instead of the stamp. */
+      for (unsigned variant = 0; variant < 3; ++variant) {
+         const bool render = variant == 1, open = variant == 2;
          test_chip = chips[c];
          struct hk_cmd_buffer *cmd = new_cmd();
          hk_cmd_buffer_device(cmd)->dev.params.features |=
             DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
             DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
          struct hk_cs *carrier = add(cmd, !render);
-         if (!render) {
+         if (!render)
             carrier->stats.cmds = 1;
+         if (open)
             cmd->current_cs.cs = carrier;
-         }
 
          uint64_t status = 0;
          struct agx_va va = {.addr = 0xa0000};
@@ -1612,11 +1649,17 @@ test_event_carrier_keeps_prior_submission(void)
          set_event(cmd, &event,
                    render ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
                           : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-         const bool stamped =
-            nstreams(cmd) == 1 &&
-            (render ? carrier->oq_stamp[1].handle == 71
-                    : carrier->timestamp.end.handle == 71);
-         T("event rides on the dispatch or render end stamp", stamped);
+         if (open) {
+            T("event store joins the open dispatch stream",
+              nstreams(cmd) == 1 && carrier->stats.cmds == 2 &&
+                 !carrier->timestamp.end.handle);
+         } else {
+            const bool stamped =
+               nstreams(cmd) == 1 &&
+               (render ? carrier->oq_stamp[1].handle == 71
+                       : carrier->timestamp.end.handle == 71);
+            T("event rides on the dispatch or render end stamp", stamped);
+         }
 
          /* Submission A: ten compute commands, its dispatch the last. */
          struct hk_queue q = {0};
@@ -1627,10 +1670,130 @@ test_event_carrier_keeps_prior_submission(void)
          T("event carrier submission resolves",
            hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, NULL));
          T(render ? "render event carrier names the earlier dispatch"
+         : open   ? "dispatch stream with the event store names the earlier "
+                    "dispatch"
                   : "compute event carrier names the earlier dispatch",
-           carrier->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-              carrier->sync.prior[HK_SYNC_CDM] == 10);
+           carrier->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+              carrier->sync.resolved.prior[HK_SYNC_CDM] == 10);
       }
+   }
+}
+
+static void
+test_oq_narrow_sync_and_compute_fold(void)
+{
+   /* 1. Pure HK_SYNC_STAMP post_gfx does not acquire HK_SYNC_GFX_MEM and
+    *    single-render OQ availability does not wait on unrelated compute or
+    *    transfer barrier requirements, while still waiting on its render. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *c0 = add(cmd, true);
+      /* Unrelated compute->compute barrier: must not stall single-render OQ. */
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      struct hk_cs *r1 = add_inline_render(cmd, 1);
+      hk_flush_oq_pending(cmd);
+      struct hk_cs *post = last_cs(cmd);
+      T("post_gfx OQ availability excludes HK_SYNC_GFX_MEM",
+        post != r1 && (post->sync.kind & HK_SYNC_GFX_MEM) == 0 &&
+           (post->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP);
+      T("single-render OQ post_gfx waits on render without unrelated compute req",
+        post->sync.dep[HK_SYNC_VDM].cut == r1 &&
+           post->sync.dep[HK_SYNC_CDM].cut == NULL && c0 != NULL);
+   }
+
+   /* 1b. A buffer marker recorded into that stream is transfer work: the
+    *     stream then takes the recorded compute->transfer requirement too. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *c0 = add(cmd, true);
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_XFER);
+      struct hk_cs *r1 = add_inline_render(cmd, 1);
+      hk_flush_oq_pending(cmd);
+      struct hk_cs *post = last_cs(cmd);
+      T("marker setup: narrow post_gfx skips the transfer requirement",
+        post != r1 && post->sync.dep[HK_SYNC_CDM].cut == NULL);
+      hk_sync_note_marker_stream(cmd, post, 0);
+      T("marker in the post_gfx stream waits on the compute->transfer barrier",
+        post->sync.dep[HK_SYNC_CDM].cut == c0 &&
+           post->sync.dep[HK_SYNC_VDM].cut == r1 &&
+           (post->sync.kind & HK_SYNC_XFER));
+   }
+
+   /* 2. Non-stampable (>3 OQs) post_gfx folds into a following non-query
+    *    compute stream that already waits on the render (eliminating a
+    *    standalone write_u32s CDM stream). */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *post = add_post(cmd, r1, 4, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      struct hk_cs *cull = add(cmd, true);
+      cull->stats.cmds++;
+
+      T("fold setup: render + deferred post + culling compute",
+        nstreams(cmd) == 3 && post->oq_avail_deferred &&
+           cull->sync.dep[HK_SYNC_VDM].cut == r1);
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("non-stampable OQ post_gfx folded into following compute stream",
+        nstreams(cmd) == 2 && ndispatched == 1 && dispatched[0].cs == cull &&
+           dispatched[0].writes == 4 &&
+           (cull->sync.kind & HK_SYNC_STAMP) != 0 &&
+           cmd->sync.last[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM] == cull);
+   }
+
+   /* 3. Negative: a following query-access compute stream must NOT absorb
+    *    post_gfx (it may read query results/availability before its tail). */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *post = add_post(cmd, r1, 4, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      struct hk_cs *qcopy = add(cmd, true);
+      qcopy->stats.cmds++;
+      qcopy->query_access = true;
+      (void)r1;
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("query-access compute stream keeps post_gfx standalone",
+        nstreams(cmd) == 3 && ndispatched == 1 && dispatched[0].cs == post &&
+           dispatched[0].writes == 4);
+   }
+
+   /* 4. Negative: a following compute stream that does NOT wait on the render
+    *    must NOT absorb post_gfx. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *r1 = add(cmd, false);
+      struct hk_cs *post = add_post(cmd, r1, 4, false);
+      if (!hk_defer_oq_available(cmd, post))
+         abort();
+      struct hk_cs *indep = add(cmd, true);
+      indep->stats.cmds++;
+      (void)r1;
+
+      ndispatched = 0;
+      hk_resolve_deferred_oq_available(cmd);
+      T("independent compute stream not waiting on render does not absorb post_gfx",
+        nstreams(cmd) == 3 && ndispatched == 1 && dispatched[0].cs == post &&
+           dispatched[0].writes == 4);
    }
 }
 
@@ -1661,6 +1824,7 @@ main(void)
    test_event_stamp_not_copied();
    test_event_after_render_query();
    test_event_carrier_keeps_prior_submission();
+   test_oq_narrow_sync_and_compute_fold();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -126,6 +126,8 @@ static const struct drm_asahi_params_global params_g16s = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /* An explicit capability-bearing fixture tests RT exposure and eight queues.
@@ -153,6 +155,8 @@ static const struct drm_asahi_params_global params_g16s_rt = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /* The AS-only contract deliberately lacks the traversal capability. */
@@ -178,6 +182,8 @@ static const struct drm_asahi_params_global params_g16s_as = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /*
@@ -224,6 +230,7 @@ static const struct drm_asahi_params_global params_g17p = {
                   DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |                        \
                   DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                    \
                   DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |                       \
+                  DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |               \
                   DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |                        \
                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS,                       \
       .gpu_generation = 16, .gpu_variant = (variant), .gpu_revision = 0x11,   \
@@ -433,6 +440,7 @@ static const struct drm_asahi_params_global params_g17s_kernel = {
    .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                DRM_ASAHI_FEATURE_RENDER_RESOURCES |
@@ -1966,6 +1974,20 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
             fprintf(log, "    ts start=%u:%u end=%u:%u\n",
                     render.ts_vtx.start.handle, render.ts_vtx.start.offset,
                     render.ts_frag.end.handle, render.ts_frag.end.offset);
+         offset += sizeof(header) + header.size;
+         continue;
+      } else if (header.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS &&
+                 header.size % sizeof(struct drm_asahi_attachment) == 0) {
+         fprintf(log, "\n");
+         const unsigned count = header.size / sizeof(struct drm_asahi_attachment);
+         for (unsigned i = 0; i < count; ++i) {
+            struct drm_asahi_attachment att;
+            memcpy(&att, cmdbuf + offset + sizeof(header) + i * sizeof(att),
+                   sizeof(att));
+            fprintf(log, "    attachment %u ptr=0x%llx size=0x%llx\n", i,
+                    (unsigned long long)att.pointer,
+                    (unsigned long long)att.size);
+         }
          offset += sizeof(header) + header.size;
          continue;
       }

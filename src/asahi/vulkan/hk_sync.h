@@ -161,6 +161,16 @@ enum hk_sync_sq {
 
 #define HK_SYNC_NUM_SQ 2
 
+static inline bool
+hk_sync_submit_stream_count_fits(const uint64_t sq_count[HK_SYNC_NUM_SQ])
+{
+   /* Leave room for a leading carrier and a trailing host flush, and for
+    * up to two positions per command in submission bookkeeping. */
+   const uint64_t max_streams = UINT32_MAX / 2 - 2;
+   return sq_count[HK_SYNC_VDM] <= max_streams &&
+          sq_count[HK_SYNC_CDM] <= max_streams - sq_count[HK_SYNC_VDM];
+}
+
 /* A requirement on one subqueue: the latest stream recorded in this command
  * buffer that must complete first (NULL: none in this command buffer), and
  * the kinds of streams recorded before this command buffer that must
@@ -322,6 +332,16 @@ struct hk_sync_vdm_att {
    uint64_t att_bloom;
 };
 
+/* The resolved fields of one occurrence of a stream in a submission. */
+struct hk_sync_resolved {
+   uint32_t index;
+   uint16_t barrier[HK_SYNC_NUM_SQ];
+   uint16_t barrier_ta[HK_SYNC_NUM_SQ];
+   uint64_t prior[HK_SYNC_NUM_SQ];
+   uint64_t prior_ta[HK_SYNC_NUM_SQ];
+   bool ta_split;
+};
+
 /* Per-stream state, embedded in hk_cs. */
 struct hk_sync_stream {
    /* Recording order. Equal to list order for every pair the tracking
@@ -336,18 +356,11 @@ struct hk_sync_stream {
     * before it. */
    struct hk_cs *prev_mem;
 
-   /* Set at submission: 1-based position among the commands of this
-    * subqueue in the ioctl being built. Like the resolved fields below, it
-    * describes one occurrence of the stream: a simultaneous-use command
-    * buffer may occur more than once in a submission
-    * (hk_sync_resolve_submit()). */
-   uint32_t index;
+   /* Position in the finalized recording's stream list, for simultaneous use. */
+   uint32_t submit_slot;
 
-   /* Resolved barrier fields for the ioctl being built. */
-   uint16_t barrier[HK_SYNC_NUM_SQ];
-
-   /* Exact historical source prefixes, resolved afresh at each submission. */
-   uint64_t prior[HK_SYNC_NUM_SQ];
+   /* Single-use submission scratch. Simultaneous use keeps this on the queue. */
+   struct hk_sync_resolved resolved;
 
    uint8_t kind;
    /* Render stream had an optimal VK_IMAGE_CREATE_ALIAS_BIT attachment whose
@@ -363,9 +376,6 @@ struct hk_sync_stream {
     * tile. Resolved like dep into barrier_ta/prior_ta; ta_split when they
     * differ from barrier/prior. */
    struct hk_sync_dep dep_ta[HK_SYNC_NUM_SQ];
-   uint16_t barrier_ta[HK_SYNC_NUM_SQ];
-   uint64_t prior_ta[HK_SYNC_NUM_SQ];
-   bool ta_split;
 
    /* For a render: it draws with a pre-rasterization shader that reads
     * images, so its vertex half also waits on HK_SYNC_GFX_IMG, as of the
@@ -388,20 +398,26 @@ struct hk_sync_stream {
     * what earlier dependencies ask of later transfer work. */
    bool brl_transition;
    uint8_t brl_carry;
+   /* Pre-rasterization helpers in a depth-only render do not access
+    * spilled color attachments on behalf of the fragment stages. */
+   bool depth_only_pre_gfx;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
 };
 
-#define HK_HEAP_SLOTS 8u
+static inline uint8_t
+hk_sync_stream_carry(const struct hk_sync_stream *stream, uint8_t kind)
+{
+   if (stream->brl_transition)
+      return stream->brl_carry;
 
-/* The resolved fields of one occurrence of a stream in a submission. */
-struct hk_sync_resolved {
-   uint16_t barrier[HK_SYNC_NUM_SQ];
-   uint16_t barrier_ta[HK_SYNC_NUM_SQ];
-   uint64_t prior[HK_SYNC_NUM_SQ];
-   uint64_t prior_ta[HK_SYNC_NUM_SQ];
-   bool ta_split;
-};
+   uint8_t carry = hk_sync_full_kinds(kind);
+   if (stream->depth_only_pre_gfx)
+      carry &= ~HK_SYNC_GFX_FRAG;
+   return carry;
+}
+
+#define HK_HEAP_SLOTS 8u
 
 /* Per-command-buffer state. */
 struct hk_sync_state {
@@ -450,16 +466,17 @@ struct hk_sync_state {
 
    /* Kind for streams created now. 0 infers from the recording context. */
    uint8_t kind_override;
+   bool oq_single_render_post_gfx;
 
    /* Depth of transfer entry points on the stack. */
    uint16_t xfer_depth;
 
    /* G17P transfer writes not yet ordered before graphics (see
     * hk_sync_xfer_write): the destination of the transfer being recorded,
-    * the noted writes, and the latest stream with a write any graphics work
-    * may access. xfer_version changes whenever the notes do. */
+    * the count of noted writes (stored in xfer_writes[] at the tail), and the
+    * latest stream with a write any graphics work may access. xfer_version
+    * changes whenever the notes do. */
    struct hk_sync_xfer_dst xfer_dst;
-   struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
    uint8_t xfer_write_count;
    struct hk_cs *xfer_any;
    uint32_t xfer_version;
@@ -507,17 +524,22 @@ struct hk_sync_state {
    /* Recording the commands of an acceleration-structure build
     * (hk_sync_barrier()). */
    bool as_build;
+   /* The compute stream the latest acceleration-structure build ended in,
+    * and its launch count then (hk_sync_note_as_build_end()). */
+   struct hk_cs *as_build_end_cs;
+   uint32_t as_build_end_cmds;
 
    /* Timestamps written as copies of an earlier end stamp
     * (hk_sync_write_timestamp()), and the latest stream on each subqueue
-    * whose stamp they read. They are recorded in one launch in a
-    * timestamp-only compute stream ordered after those streams: the next
-    * timestamp carrier that follows them anyway, or a command of their own
-    * before the next query command or event write, at the end of the
-    * command buffer, or when the batch is full
-    * (hk_sync_flush_stamp_copies()). */
-   struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
+    * whose stamp they read. Entries live in stamp_copies[] at the tail,
+    * bounded by stamp_copy_count. */
    uint8_t stamp_copy_count;
+   /* A later timestamp was placed on a stream without flushing the pending
+    * copies first (for example inside a render pass, or on a pass-merge
+    * candidate). Converting those pending copies into post-stream carriers
+    * could then latch them after that later timestamp, so they must stay
+    * value copies of their sources. */
+   bool stamp_copy_must_copy;
    struct hk_cs *stamp_copy_after[HK_SYNC_NUM_SQ];
 
    /* Source kinds of the host-availability dependencies recorded and not yet
@@ -525,10 +547,10 @@ struct hk_sync_state {
     * after this submission's work (hk_sync_host_flush_prefix()). */
    uint8_t host_flush_kinds;
 
-   /* Tile hazards: attachment footprints of the open pass instance and
-    * the latest earlier render stream it shares a tile with. The command
-    * buffer keeps the recorded instances (hk_cmd_buffer::sync_pass_records). */
-   struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
+   /* Tile hazards: attachment footprints of the open pass instance (stored in
+    * pass_fp[] at the tail, bounded by pass_fp_count) and the latest earlier
+    * render stream it shares a tile with. The command buffer keeps the
+    * recorded instances (hk_cmd_buffer::sync_pass_records). */
    uint8_t pass_fp_count;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
    /* The latest earlier render that only the fragment half waits for: it
@@ -565,6 +587,13 @@ struct hk_sync_state {
     * HK_SYNC_GFX_MEM. */
    bool has_alias_image_render;
    uint32_t buffer_alias_mem_gen;
+
+   /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
+    * overwritten via a full struct assignment before its count advances, and
+    * every reader stays below *_count. */
+   struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
+   struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
+   struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
 };
 
 /* Per-queue state: kinds of streams ever submitted on each subqueue. A
@@ -599,6 +628,8 @@ struct hk_sync_queue {
    struct hk_sync_recent recent[HK_SYNC_RECENT_FOOTPRINTS];
    uint32_t recent_next, recent_count;
    uint64_t recent_max, evicted;
+   uint64_t recent_last_point;
+   bool recent_non_monotonic;
    /* Complete writes need no preservation query against other complete
     * writes, including entries evicted from the bounded ring: only a
     * preserving footprint shares a tile (footprints_share_tile()). Retain
@@ -631,6 +662,7 @@ struct hk_sync_queue {
    } retired[HK_SYNC_RETIRED_RING];
    uint32_t retired_next, retired_count;
    uint64_t retired_ord[HK_SYNC_NUM_SQ];
+   uint64_t retired_checked_completed;
 };
 
 void hk_sync_reset(struct hk_cmd_buffer *cmd);
@@ -792,6 +824,7 @@ struct hk_cs *hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
  * command that follows cannot run before the stamp is taken. */
 void hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd);
 void hk_sync_end_cs_if_gfx_waits(struct hk_cmd_buffer *cmd);
+void hk_sync_note_as_build_end(struct hk_cmd_buffer *cmd);
 
 /* Timestamps. */
 void hk_sync_write_timestamp(struct hk_cmd_buffer *cmd,
@@ -807,6 +840,12 @@ void hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd);
  * end it. Every later first scope that names HK_SYNC_STAMP orders after
  * them; no application dependency does. */
 void hk_sync_flush_stamp_copies(struct hk_cmd_buffer *cmd);
+
+/* When pending timestamp copies are eligible to become timestamp-only carriers
+ * of their own, emit those carriers before later work opens so each stamp stays
+ * at its recorded position. Copies that must keep a value-copy launch stay
+ * pending. */
+void hk_sync_flush_stamp_copies_as_carriers(struct hk_cmd_buffer *cmd);
 
 /* The compute stream a timestamp query reset records into: after every
  * earlier stream but other such resets (HK_SYNC_QRESET_SCOPE). Record with
@@ -876,6 +915,11 @@ bool hk_sync_submit_needs_completed(const struct hk_queue *queue,
                                     struct hk_cmd_buffer *const *cmdbufs,
                                     unsigned count);
 bool hk_sync_submit_has_unretired_priors(const struct hk_queue *queue);
+bool hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
+                                      struct hk_cmd_buffer *const *cmdbufs,
+                                      unsigned count,
+                                      const uint64_t wait_floor[HK_SYNC_NUM_SQ],
+                                      bool host_flush);
 
 /* The driver's own resolve pass after a render: waits on the render. */
 void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd);
@@ -902,9 +946,10 @@ void hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  *
  * A command buffer may occur more than once in cmdbufs, and its streams then
  * resolve differently at each occurrence. Unless out is NULL, it receives
- * one entry per stream occurrence in submission order; the caller loads each
- * into its stream (hk_sync_load_resolved()) before emitting it. The streams
- * keep the fields of their last occurrence.
+ * one entry per stream occurrence in submission order. Simultaneous-use
+ * command buffers require out and keep their recorded streams immutable.
+ * *tail_raised_out says whether the queue tail rose where it orders a later
+ * submission's leading top-of-pipe timestamp (hk_queue::drm.last_tail_point).
  */
 bool hk_sync_resolve_submit_ex(struct hk_queue *queue,
                                struct hk_cmd_buffer *const *cmdbufs,
@@ -944,6 +989,6 @@ bool hk_sync_host_flush_prefix(struct hk_sync_queue *q, uint8_t kinds,
                                uint16_t barrier[HK_SYNC_NUM_SQ],
                                uint64_t prior[HK_SYNC_NUM_SQ]);
 uint8_t hk_sync_cmd_kinds(const struct hk_cmd_buffer *cmd, unsigned sq);
-void hk_sync_load_resolved(struct hk_cs *cs, const struct hk_sync_resolved *r);
+void hk_sync_assign_submit_slots(struct hk_cmd_buffer *cmd);
 
 bool hk_sync_can_defer_unordered_start_ts(struct hk_cmd_buffer *cmd);

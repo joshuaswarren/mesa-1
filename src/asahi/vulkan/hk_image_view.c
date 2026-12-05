@@ -463,14 +463,14 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       cfg.unk_mipmapped = layout->levels > 1;
       cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3;
 
-      /* On native HAL200 (G16G/G17P), spilled compressed colour attachments are
+      /* On native AGX3B / Gen9, spilled compressed colour attachments are
        * decompressed in place before the render pass and written through an
        * uncompressed eMRT PBE. Keeping emrt_texture uncompressed avoids
        * compressed-read vs uncompressed-write texture-cache hazards during
        * in-pass blending. */
       const bool compressed_tex =
          layout->compressed &&
-         !(agx_chip_native_hal200(dev->dev.chip) &&
+         !(agx_chip_native_agx3(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT);
       if (compressed_tex) {
          cfg.compressed = true;
@@ -955,6 +955,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       view->g17p_uscaled_normalized =
          hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE;
    }
+   view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);
 
    /* First, figure out which image planes we need. For depth/stencil, we only
     * have one aspect viewed at a time.
