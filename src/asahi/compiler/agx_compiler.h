@@ -1354,6 +1354,7 @@ bool agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices);
 bool agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p);
 void agx_lower_agx3_fma_sources(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
+bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
 
 struct agx_cycle_estimate {
    /* ALU throughput */
