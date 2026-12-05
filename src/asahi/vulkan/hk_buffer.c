@@ -184,10 +184,18 @@ hk_GetDeviceBufferMemoryRequirements(
       hk_device_physical(dev), pInfo->pCreateInfo->usage,
       pInfo->pCreateInfo->flags);
 
+   uint32_t type_bits = BITFIELD_MASK(pdev->mem_type_count);
+
+   const VkExternalMemoryBufferCreateInfo *external_info =
+      vk_find_struct_const(pInfo->pCreateInfo->pNext,
+                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   if (external_info != NULL && external_info->handleTypes != 0)
+      type_bits = hk_external_buffer_type_bits(pdev, type_bits);
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = type_bits,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -262,10 +270,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          VK_FROM_HANDLE(hk_device, dev, device);
          size_t size = MIN2(mem->bo->size, buffer->va->size_B);
 
-         /* Lower mapping: read-write */
+         /* Lower mapping: read-write, plus the cached-leaf flag when the
+          * memory's BO carries it (the pure DEVICE_LOCAL weights type). */
          int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
                                size, pBindInfos[i].memoryOffset,
-                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                                  ((mem->bo->flags & AGX_BO_CACHED)
+                                      ? DRM_ASAHI_BIND_CACHED
+                                      : 0));
          if (ret)
             return VK_ERROR_UNKNOWN;
 

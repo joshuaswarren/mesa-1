@@ -150,3 +150,26 @@ _dev_icd = custom_target(
 )
 
 devenv.append('VK_DRIVER_FILES', _dev_icd.full_path())
+
+if with_tests
+  test(
+    'hk_memory_types',
+    executable(
+      'hk_memory_types_test',
+      files('tests/hk_memory_types_test.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [
+        inc_gallium,
+        inc_gallium_aux,
+        inc_include,
+        inc_src,
+        inc_asahi,
+        inc_virtio_gpu,
+        inc_virtio_vdrm,
+      ],
+      dependencies : [hk_deps],
+    ),
+    suite : ['asahi'],
+  )
+endif
