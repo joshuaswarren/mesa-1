@@ -670,7 +670,22 @@ agx3_try_float_modifier(struct util_dynarray *emission,
       deposit |= I->src[s].kill || I->src[s].cache || I->src[s].discard;
    if (I->nr_dests == 1)
       deposit |= I->dest[0].cache;
-   if (!has_mod && !(enc == AGX_ISA_ENCODING_AGX3C && scalar_regs && deposit))
+
+   /* The compact f32mul/f32fma forms keep seven-bit register fields
+    * while the runtime form carries nine. A plain op over the high half
+    * of the register file has no compact encoding, so route it through
+    * the runtime form the modified ops already use. f32add's compact
+    * form covers the whole file and stays on it. */
+   bool wide = false;
+   if (!is_add) {
+      wide = I->nr_dests == 1 && agx3_src_is_register(I->dest[0]) &&
+             I->dest[0].value >= 128;
+      for (unsigned s = 0; s < I->nr_srcs; ++s)
+         wide |= agx3_src_is_register(I->src[s]) &&
+                 I->src[s].value >= 128;
+   }
+   if (!has_mod &&
+       !(enc == AGX_ISA_ENCODING_AGX3C && scalar_regs && (deposit || wide)))
       return 0; /* the compact no-modifier packer handles it */
 
    const unsigned want = is_fma ? 3 : 2;
@@ -14785,6 +14800,22 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                        agx3_post_ra_hint(src), dest.cache,
                                        wait, src.neg, src.abs, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
+            continue;
+         }
+
+         /* The select-core f32_rint keeps seven-bit operand fields; the
+          * G17G funop form carries nine. Floor, ceil and trunc already
+          * reach it through agx3_map_funop -- roundeven only needs the
+          * same route once an operand enters the high half of the file. */
+         if (enc == AGX_ISA_ENCODING_AGX3C &&
+             I->op == AGX_OPCODE_ROUNDEVEN && I->nr_dests == 1 &&
+             I->nr_srcs == 1 &&
+             ((agx3_src_is_register(I->dest[0]) &&
+               I->dest[0].value >= 128) ||
+              (agx3_src_is_register(I->src[0]) &&
+               I->src[0].value >= 128))) {
+            if (!agx3_emit_funop(emission, enc, I, AGX3_FUNOP_RINT, wait))
                AGX3_REFUSE(I);
             continue;
          }
