@@ -2562,9 +2562,22 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                          AGX3_G17P_MAX_SPILL_B) ||
        s->info.stage != MESA_SHADER_COMPUTE || agx_is_indirect(grid) ||
       (!g18 && s->b.info.local_size) || s->b.info.uses_ray_traversal ||
-       (g18 && (s->b.info.scratch_size || linked->b.scratch_size ||
-                s->b.info.agx3_spectpr_scratch_size ||
-                s->b.info.nr_preamble_gprs)) ||
+       /* G18G admits per-thread scratch and the SPECTPR frame: the kernel
+        * sizes the stream's owned pool from the submitted resource words
+        * (drm_asahi_g18_compute_resources), within the bounds mirrored
+        * below. Constant-program scratch has no kernel launch contract
+        * yet, so preambles stay refused; imageblock_stride is
+        * graphics-only. */
+       (g18 && (s->b.info.nr_preamble_gprs ||
+                s->b.info.preamble_scratch_size ||
+                s->b.info.imageblock_stride || linked->b.nr_gprs > 256 ||
+                (uint64_t)s->b.info.local_size * 4 > 32768 ||
+                ALIGN_POT(s->b.info.scratch_size, 16) > 0xffffu * 4u ||
+                ALIGN_POT(linked->b.scratch_size, 16) > 0xffffu * 4u ||
+                ALIGN_POT(s->b.info.agx3_spectpr_scratch_size, 16) >
+                   0xffffu * 4u ||
+                ALIGN_POT(linked->b.agx3_spectpr_scratch_size, 16) >
+                   0xffffu * 4u)) ||
        (g18 && s->info.g18_unlowered_image) ||
        s->info.agx3_txf_texture_valid ||
        (s->info.agx3_storage_image_valid && !g18) ||
@@ -2750,14 +2763,26 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  ranges[i].size_halfs, ranges[i].address);
    }
 
+   /* AGX3C shared indices are over-strided 4x: the SPECLM footprint is the
+    * strided size (element index * 4B slot), while the kernel's v2
+    * local_bytes word below counts the actual byte demand. */
    const uint32_t threadgroup_bytes =
       s->b.info.local_size
-         ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
+         ? MAX2(256u, ALIGN_POT((uint32_t)s->b.info.local_size * 4u, 64u))
          : 0;
+   /* SPECTPR carries the thread-private spill frame in quads; the kernel
+    * rounds the frame to 16 in the same units for the resource words. */
+   const uint32_t scratch_bytes =
+      ALIGN_POT(MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+                     MAX2(s->b.info.agx3_spectpr_scratch_size,
+                          linked->b.agx3_spectpr_scratch_size)), 16);
    const struct agx3_g17p_graphics_program_desc desc = {
       .program_va = program_t.gpu, .shader_va = shader_va,
       .uniform_ranges = ranges, .uniform_range_count = range_count,
       .shader_binary_size = linked->b.size, .nr_gprs = linked->b.nr_gprs,
+      /* G18G's TPS builder packs the spill frame into SPECTPR; the G17G
+       * path below keeps its prior zero fill. */
+      .scratch_size = g18 ? scratch_bytes : 0,
       .compiler_d_valid = s->b.info.agx3_staging_known,
       .compiler_d = (uint32_t)s->b.info.agx3_staging_halfs * 2,
       .threadgroup_memory_size_B = threadgroup_bytes,
@@ -2877,18 +2902,33 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint32_t stride =
          MAX2(cs->g18_compute_resources.imageblock_stride,
               s->b.info.imageblock_stride);
+      const uint32_t scratch =
+         MAX2(cs->g18_compute_resources.scratch_bytes, scratch_bytes);
+      const uint32_t local_bytes =
+         MAX2(cs->g18_compute_resources.local_bytes, s->b.info.local_size);
       if (prod >= prev_prod || cs->stats.cmds == 0) {
+         /* v2: agx3 compiles element-index shared accesses, so
+          * local_bytes is the actual byte footprint (the kernel's v1
+          * fourfold scale is for byte-offset legacy shaders). */
          cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
-            .version = 1,
+            .version = 2,
             .flags = 1,
             .registers_16 = regs,
+            /* The encoder's witnessed convention: the same aligned spill
+             * frame in both scratch fields (the kernel takes the max). */
+            .scratch_bytes = scratch,
+            .spectpr_scratch_bytes = scratch,
             .staging_16 = staging,
+            .local_bytes = local_bytes,
             .imageblock_stride = stride,
             .local_size = {local_size.x, local_size.y, local_size.z},
          };
       } else {
          cs->g18_compute_resources.registers_16 = regs;
+         cs->g18_compute_resources.scratch_bytes = scratch;
+         cs->g18_compute_resources.spectpr_scratch_bytes = scratch;
          cs->g18_compute_resources.staging_16 = staging;
+         cs->g18_compute_resources.local_bytes = local_bytes;
          cs->g18_compute_resources.imageblock_stride = stride;
       }
       /* Launch-count cap only (the rel30 code cap is retired: the gate
