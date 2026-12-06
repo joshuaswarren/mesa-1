@@ -11547,6 +11547,27 @@ TEST_F(AGX3PackBinary, G18GHalfBfeilPacksAllHalfDynamicShift)
    }
 }
 
+/* The all-half G18G endpoint is only witnessed below half 128: llama.cpp's
+ * mul_mat_vec_iq4_xs allocates the shift above that bound and reaches the
+ * packer as bfeil d16:175, #0, h16:175, s16:50.cache. The shared srl
+ * endpoint still packs it, degrading the count's cache to retained. */
+TEST_F(AGX3PackBinary, G18GHalfBfeilPacksAboveHalf128)
+{
+   for (bool cache_shift : {false, true}) {
+      SCOPED_TRACE(cache_shift);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index value = agx_register(175, AGX_SIZE_16);
+      agx_index shift = agx_register(50, AGX_SIZE_16);
+      shift.cache = cache_shift;
+      agx_bfeil_to(b, agx_register(175, AGX_SIZE_16), agx_immediate(0),
+                   value, shift, 0);
+      agx_stop(b);
+      EXPECT_FALSE(pack(b).empty());
+   }
+}
+
 /* Off G18G the 16-bit register count stays refused: the all-half srl
  * endpoint is pinned by G17G/G18G witnesses only, so a half count on a
  * plain AGX3C device or beside a wide operand keeps the form closed. */

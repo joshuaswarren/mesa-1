@@ -22293,7 +22293,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                agx3_post_ra_hint(value), agx3_post_ra_hint(shift),
             };
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-            const bool encoded = I->op == AGX_OPCODE_BFI
+            bool encoded = I->op == AGX_OPCODE_BFI
                ? (agx_is_g18g(&ctx->key->dev)
                    ? agx3_alu_sll_reg_g18g
                    : agx3_alu_sll_reg)(
@@ -22304,6 +22304,23 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    : agx3_alu_srl_reg)(
                      enc,dest.value,true,dest.cache,src,src_16,
                                   hints,wait,bytes,&len);
+            if (!encoded) {
+               /* The G18G all-half form is only witnessed below half 128: a
+                * wider operand takes the shared endpoint, whose count slot
+                * carries no cache bit, so a cached count degrades to
+                * retained (f40 = 0) — the convention the wide-count
+                * endpoints below already use. */
+               const enum agx3_alu_hint wide_hints[2] = {
+                  hints[0],
+                  hints[1] == AGX3_ALU_HINT_CACHE ? AGX3_ALU_HINT_NONE
+                                                : hints[1],
+               };
+               encoded = I->op == AGX_OPCODE_BFI
+                  ? agx3_alu_sll_reg(enc,dest.value,true,dest.cache,src,
+                                     src_16,wide_hints,wait,bytes,&len)
+                  : agx3_alu_srl_reg(enc,dest.value,true,dest.cache,src,
+                                     src_16,wide_hints,wait,bytes,&len);
+            }
             if (!encoded || !agx3_append(emission,bytes,len))
                AGX3_REFUSE(I);
             continue;
@@ -22694,10 +22711,26 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                           : agx3_post_ra_hint(shift),
             };
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-            if (!(half_count ? agx3_alu_srl_reg_g18g : agx3_alu_srl_reg)(
-                     enc, dest.value, dest.size == AGX_SIZE_16,
-                     dest.cache, src, narrow, hints, wait, bytes, &len) ||
-                !agx3_append(emission, bytes, len))
+            bool encoded = (half_count ? agx3_alu_srl_reg_g18g
+                                       : agx3_alu_srl_reg)(
+               enc, dest.value, dest.size == AGX_SIZE_16,
+               dest.cache, src, narrow, hints, wait, bytes, &len);
+            if (!encoded && half_count) {
+               /* The all-half G18G form is only witnessed below half 128: a
+                * wider operand takes the shared endpoint, which has no
+                * grounded cache bit for the count, so it degrades to
+                * retained (f40 = 0). */
+               const enum agx3_alu_hint wide_hints[2] = {
+                  hints[0],
+                  hints[1] == AGX3_ALU_HINT_CACHE ? AGX3_ALU_HINT_NONE
+                                                : hints[1],
+               };
+               encoded = agx3_alu_srl_reg(enc, dest.value,
+                                          dest.size == AGX_SIZE_16,
+                                          dest.cache, src, narrow,
+                                          wide_hints, wait, bytes, &len);
+            }
+            if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
          }
