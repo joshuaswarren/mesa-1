@@ -22665,25 +22665,38 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              agx3_src_is_register(I->src[2])) {
             const agx_index dest = I->dest[0], value = I->src[1];
             const agx_index shift = I->src[2];
+            /* G18G lowers the register count in the same half domain as the
+             * value: the Native905 all-half srl is the only grounded 16-bit
+             * count form, so every wider operand combination stays closed. */
+            const bool half_count = shift.size == AGX_SIZE_16;
             if (!agx3_src_is_register(dest) || dest.memory ||
                 (dest.size != AGX_SIZE_16 && dest.size != AGX_SIZE_32) ||
                 agx_channels(dest) != 1 || !agx3_src_is_register(value) ||
                 value.memory || value.abs || value.neg || value.kill ||
                 (value.size != AGX_SIZE_16 && value.size != AGX_SIZE_32) ||
                 agx_channels(value) != 1 || shift.memory ||
-                shift.size != AGX_SIZE_32 || agx_channels(shift) != 1 ||
+                (shift.size != AGX_SIZE_32 && shift.size != AGX_SIZE_16) ||
+                agx_channels(shift) != 1 ||
                 shift.abs || shift.neg || shift.kill ||
-                (value.cache && value.discard) || (shift.cache && shift.discard))
+                (value.cache && value.discard) || (shift.cache && shift.discard) ||
+                (half_count &&
+                 (dest.size != AGX_SIZE_16 || value.size != AGX_SIZE_16 ||
+                  !agx_is_g18g(&ctx->key->dev))))
                AGX3_REFUSE(I);
             const uint16_t src[2] = {value.value, shift.value};
-            const bool narrow[2] = {value.size == AGX_SIZE_16, false};
+            const bool narrow[2] = {value.size == AGX_SIZE_16, half_count};
             const enum agx3_alu_hint hints[2] = {
                agx3_post_ra_hint(value),
-               shift.cache ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(shift),
+               /* The wide-count endpoint has no grounded cache bit for the
+                * count (NONE retains); the G18G all-half form carries the
+                * count's real cache hint on f40. */
+               !half_count && shift.cache ? AGX3_ALU_HINT_NONE
+                                          : agx3_post_ra_hint(shift),
             };
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-            if (!agx3_alu_srl_reg(enc, dest.value, dest.size == AGX_SIZE_16,
-                                  dest.cache, src, narrow, hints, wait, bytes, &len) ||
+            if (!(half_count ? agx3_alu_srl_reg_g18g : agx3_alu_srl_reg)(
+                     enc, dest.value, dest.size == AGX_SIZE_16,
+                     dest.cache, src, narrow, hints, wait, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
