@@ -3388,11 +3388,16 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
        * incremented above: 1 means the helper is alone in the stream. */
       const struct drm_asahi_g18_compute_resources helper_resources = {
          .version = 1,
-         .flags = 1,
+         .flags = (prog->info.agx3_staging_known ? 1u : 0u) |
+                  (prog->info.nr_preamble_gprs > 0 ? 2u : 0u),
          .registers_16 = prog->info.nr_gprs,
          .scratch_bytes = prog->info.scratch_size,
          .spectpr_scratch_bytes = prog->info.agx3_spectpr_scratch_size,
          .staging_16 = prog->info.agx3_staging_halfs,
+         .constant_registers_16 = prog->info.nr_preamble_gprs,
+         .constant_staging_16 = prog->info.nr_preamble_gprs > 0
+                                   ? prog->info.agx3_preamble_staging_halfs
+                                   : 0,
          .local_bytes = HK_G18_LOCAL_BYTES(prog->info.local_size),
          .imageblock_stride = prog->info.imageblock_stride,
          .local_size = {prog->b.workgroup.x, prog->b.workgroup.y,
