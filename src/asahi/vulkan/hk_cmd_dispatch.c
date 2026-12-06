@@ -1724,9 +1724,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        s->info.stage != MESA_SHADER_COMPUTE ||
        (!g18_groups && agx_is_indirect(grid)) ||
       (!g18 && s->b.info.local_size) || s->b.info.uses_ray_traversal ||
-       (g18 && (s->b.info.scratch_size || linked->b.scratch_size ||
-                s->b.info.agx3_spectpr_scratch_size ||
-                s->b.info.nr_preamble_gprs)) ||
+       /* G18G admits per-thread scratch and the SPECTPR frame: the
+        * kernel sizes the stream's owned pool from the submitted
+        * resource words (drm_asahi_g18_compute_resources), within the
+        * bounds mirrored below. Constant-program scratch has no kernel
+        * launch contract yet, so preambles stay refused;
+        * imageblock_stride is graphics-only. */
+       (g18 && (s->b.info.nr_preamble_gprs ||
+                s->b.info.preamble_scratch_size ||
+                s->b.info.imageblock_stride || linked->b.nr_gprs > 256 ||
+                ALIGN_POT(s->b.info.scratch_size, 16) > 0xffffu * 4u ||
+                ALIGN_POT(linked->b.scratch_size, 16) > 0xffffu * 4u ||
+                ALIGN_POT(s->b.info.agx3_spectpr_scratch_size, 16) >
+                   0xffffu * 4u ||
+                ALIGN_POT(linked->b.agx3_spectpr_scratch_size, 16) >
+                   0xffffu * 4u)) ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
        s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid ||
        !local_size.x || !local_size.y || !local_size.z ||
@@ -1802,10 +1814,19 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       s->b.info.local_size
          ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
          : 0;
+   /* SPECTPR carries the thread-private spill frame in quads; the kernel
+    * rounds the frame to 16 in the same units for the resource words. */
+   const uint32_t scratch_bytes =
+      ALIGN_POT(MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+                     MAX2(s->b.info.agx3_spectpr_scratch_size,
+                          linked->b.agx3_spectpr_scratch_size)), 16);
    const struct agx3_g17p_graphics_program_desc desc = {
       .program_va = program_t.gpu, .shader_va = shader_va,
       .uniform_ranges = ranges, .uniform_range_count = range_count,
       .shader_binary_size = linked->b.size, .nr_gprs = linked->b.nr_gprs,
+      /* G18G's TPS builder packs the spill frame into SPECTPR; the G17G
+       * path keeps its prior zero fill. */
+      .scratch_size = g18 ? scratch_bytes : 0,
       .compiler_d_valid = s->b.info.agx3_staging_known,
       .compiler_d = (uint32_t)s->b.info.agx3_staging_halfs * 2,
       .threadgroup_memory_size_B = threadgroup_bytes,
@@ -1918,17 +1939,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * metadata" on 7.1.12-aurora-m6usb-ARCH (w7X isolate probes).
        * Flag bit2 (constant staging known) stays 0: the gate refuses
        * preamble shaders on G18G today, and bit2 without bit1 was
-       * measured admission-rejected EINVAL. Scratch, spectpr and the
-       * constant_* words are declared even though the gate refuses those
-       * shaders on G18G, so a later gate change cannot silently
-       * under-declare the plan. */
+       * measured admission-rejected EINVAL. Scratch and spectpr carry
+       * real demand now that the gate admits them — the linked binary
+       * is authoritative for the actual footprint; the constant_* words
+       * stay zero because preamble shaders remain refused, and a later
+       * gate change must not silently under-declare the plan. */
       const struct drm_asahi_g18_compute_resources launch_resources = {
          .version = 1,
          .flags = (s->b.info.agx3_staging_known ? 1u : 0u) |
                   (s->b.info.has_preamble ? 2u : 0u),
          .registers_16 = linked->b.nr_gprs,
-         .scratch_bytes = s->b.info.scratch_size,
-         .spectpr_scratch_bytes = s->b.info.agx3_spectpr_scratch_size,
+         .scratch_bytes = MAX2(s->b.info.scratch_size,
+                               linked->b.scratch_size),
+         .spectpr_scratch_bytes =
+            MAX2(s->b.info.agx3_spectpr_scratch_size,
+                 linked->b.agx3_spectpr_scratch_size),
          .staging_16 = s->b.info.agx3_staging_halfs,
          .constant_registers_16 =
             s->b.info.has_preamble ? s->b.info.nr_preamble_gprs : 0,
