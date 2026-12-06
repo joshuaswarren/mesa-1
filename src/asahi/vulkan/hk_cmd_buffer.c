@@ -3388,6 +3388,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
        * incremented above: 1 means the helper is alone in the stream. */
       const struct drm_asahi_g18_compute_resources helper_resources = {
          .version = 1,
+         /* The gate above rejects preamble programs, so bit1 (and bit2,
+          * EINVAL without bit1) is 0 today; derived, not pinned, so a
+          * later gate change cannot under-declare the plan. */
          .flags = (prog->info.agx3_staging_known ? 1u : 0u) |
                   (prog->info.nr_preamble_gprs > 0 ? 2u : 0u),
          .registers_16 = prog->info.nr_gprs,
