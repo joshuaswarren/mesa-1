@@ -11525,6 +11525,66 @@ TEST_F(AGX3PackBinary, HalfBfeilRetainsCachedDynamicShift)
    EXPECT_EQ(build(true), build(false));
 }
 
+/* G18G lowers a dynamic ushort SRL with every operand in the half domain,
+ * reaching the packer as bfeil d16, #0, h, ^h — the form llama.cpp's
+ * mul_mat_vec_iq4_xs needs (the AGX3C count is not widened to 32 bits).
+ * The Native905 all-half srl packs it; the count's cache hint rides f40. */
+TEST_F(AGX3PackBinary, G18GHalfBfeilPacksAllHalfDynamicShift)
+{
+   for (bool cache_shift : {false, true}) {
+      SCOPED_TRACE(cache_shift);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index value = agx_register(10, AGX_SIZE_16);
+      value.discard = true;
+      agx_index shift = agx_register(12, AGX_SIZE_16);
+      shift.cache = cache_shift;
+      agx_bfeil_to(b, agx_register(4, AGX_SIZE_16), agx_immediate(0),
+                   value, shift, 0);
+      agx_stop(b);
+      EXPECT_FALSE(pack(b).empty());
+   }
+}
+
+/* The all-half G18G endpoint is only witnessed below half 128: llama.cpp's
+ * mul_mat_vec_iq4_xs allocates the shift above that bound and reaches the
+ * packer as bfeil d16:175, #0, h16:175, s16:50.cache. The shared srl
+ * endpoint still packs it, degrading the count's cache to retained. */
+TEST_F(AGX3PackBinary, G18GHalfBfeilPacksAboveHalf128)
+{
+   for (bool cache_shift : {false, true}) {
+      SCOPED_TRACE(cache_shift);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index value = agx_register(175, AGX_SIZE_16);
+      agx_index shift = agx_register(50, AGX_SIZE_16);
+      shift.cache = cache_shift;
+      agx_bfeil_to(b, agx_register(175, AGX_SIZE_16), agx_immediate(0),
+                   value, shift, 0);
+      agx_stop(b);
+      EXPECT_FALSE(pack(b).empty());
+   }
+}
+
+/* Off G18G the 16-bit register count stays refused: the all-half srl
+ * endpoint is pinned by G17G/G18G witnesses only, so a half count on a
+ * plain AGX3C device or beside a wide operand keeps the form closed. */
+TEST_F(AGX3PackBinary, HalfCountBfeilStaysClosedOffG18G)
+{
+   for (bool wide : {false, true}) {
+      SCOPED_TRACE(wide);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_bfeil_to(b, agx_register(wide ? 4 : 5,
+                                   wide ? AGX_SIZE_32 : AGX_SIZE_16),
+                   agx_immediate(0), agx_register(10, AGX_SIZE_16),
+                   agx_register(12, AGX_SIZE_16), 0);
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
 TEST_F(AGX3PackBinary, BfeilKeepsNonzeroMergeBaseClosed)
 {
    agx_builder *b=builder(AGX_ISA_ENCODING_AGX3B);
