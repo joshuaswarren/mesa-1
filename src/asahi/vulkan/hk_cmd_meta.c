@@ -1450,6 +1450,22 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
       VkCopyDeviceMemoryImageInfoKHR info = vk_upgrade_copy_buffer_to_image2(
          pCopyBufferToImageInfo, regions);
 
+      /* The upgrade carries the primary read-write address, but this path
+       * READS the source. A sparse-resident source must return zeroes for
+       * nonresident pages (sparseResidencyNonResidentStrict), and only the
+       * read-only shadow maps them that way; the primary range maps them to
+       * writable scratch via hk_bind_scratch. Re-translate through the
+       * read-only shadow. For a non-sparse source (va == NULL) this is the
+       * identity. The native KHR path needs no equivalent: raw addresses
+       * come from memory-object queries, and the hk sparse shadows exist
+       * only for hk_buffer VA reservations.
+       */
+      VK_FROM_HANDLE(hk_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
+      for (unsigned i = 0; i < info.regionCount; ++i) {
+         info.pRegions[i].addressRange.address = hk_buffer_address_ro(
+            src_buffer, pCopyBufferToImageInfo->pRegions[i].bufferOffset);
+      }
+
       hk_meta_copy_memory_to_image(&cmd->vk, &dev->meta, &info);
 
       STACK_ARRAY_FINISH(regions);
