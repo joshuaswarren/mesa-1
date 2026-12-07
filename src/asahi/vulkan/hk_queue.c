@@ -638,11 +638,6 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
 {
    struct agx_submit_virt virt = {.ring_idx = ring_idx};
 
-   /* Complete the cache cleans of CPU-cached descriptor writes
-    * (hk_descriptor_set_publish()) before the GPU can read them. */
-   if (hk_g17p_cached_cmd_memory(&dev->dev))
-      util_post_flush_fence();
-
    if (dev->dev.is_virtio) {
       u_rwlock_rdlock(&dev->external_bos.lock);
       virt.extres_count = util_dynarray_num_elements(
@@ -725,7 +720,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
-            &dev->vk, "Invalid internal Asahi command stream framing");
+            &dev->vk, "Invalid internal Borealis command stream framing");
       }
       offs = span.end_offset;
       unsigned cdm_count = span.compute_count;
@@ -734,7 +729,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
-            &dev->vk, "Trailing synthetic Asahi commands without hardware");
+            &dev->vk, "Trailing synthetic Borealis commands without hardware");
       }
 
       /* We need to fix up the barriers since barriers are ioctl-relative */
@@ -763,7 +758,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
             if (chunk_timelines)
                queue->drm.timeline_value = last_attempted_point;
             return vk_device_set_lost(&dev->vk,
-                                      "Invalid historical Asahi prefix");
+                                      "Invalid historical Borealis prefix");
          }
       }
 
@@ -1037,7 +1032,7 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
             break;
 
          const uint64_t page_in_layer = target_page % layer_stride_page;
-         const unsigned idx =
+         const uint64_t idx =
             ail_page_to_sparse_index_el(layout, z, page_in_layer);
 
          agx_pack(map + idx, SPARSE_BLOCK, cfg) {
@@ -1170,14 +1165,14 @@ hk_sparse_image_opaque_bind_memory(
                    "must bind whole miptail... maybe...");
 
             const struct ail_layout *layout = &plane->layout;
-            unsigned tail_offset_B =
+            uint64_t tail_offset_B =
                layout->level_offsets_B[layout->mip_tail_first_lod];
 
             for (unsigned z = 0; z < layout->depth_px; ++z) {
                uint64_t image_offs =
-                  tail_offset_B + (z * layout->layer_stride_B);
+                  tail_offset_B + ((uint64_t)z * layout->layer_stride_B);
                uint64_t mem_offs = bind->pBinds[i].memoryOffset +
-                                   (z * layout->mip_tail_stride);
+                                   ((uint64_t)z * layout->mip_tail_stride);
 
                hk_add_bind(&b, mem, image_offs, layout->mip_tail_stride,
                            mem_offs);
@@ -1207,7 +1202,7 @@ static void
 bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
              struct ail_layout *layout, unsigned layer, unsigned level,
              VkOffset3D offset, VkExtent3D extent, struct ail_tile std_size_el,
-             unsigned mem_offset, unsigned x, unsigned y, unsigned z)
+             uint64_t mem_offset, unsigned x, unsigned y, unsigned z)
 {
    uint64_t bo_offset_B = hk_sparse_image_tile_offset_B(
       b->dev->dev.chip, layout, level, offset.x + x, offset.y + y,
@@ -1216,17 +1211,17 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
    /* Consider the standard tiles in the bound memory to be in raster order, and
     * address accordingly in standard tiles.
     */
-   unsigned mem_x_stl = x / std_size_el.width_el;
-   unsigned mem_y_stl = y / std_size_el.height_el;
-   unsigned extent_w_stl = DIV_ROUND_UP(extent.width, std_size_el.width_el);
-   unsigned extent_y_stl = DIV_ROUND_UP(extent.height, std_size_el.height_el);
-   unsigned mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
+   uint64_t mem_x_stl = x / std_size_el.width_el;
+   uint64_t mem_y_stl = y / std_size_el.height_el;
+   uint64_t extent_w_stl = DIV_ROUND_UP(extent.width, std_size_el.width_el);
+   uint64_t extent_y_stl = DIV_ROUND_UP(extent.height, std_size_el.height_el);
+   uint64_t mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
                            (extent_w_stl * mem_y_stl) + mem_x_stl;
 
    /* There are 4 hardware tiles per standard tile, so offset
     * accordingly for each hardware tile.
     */
-   unsigned mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
+   uint64_t mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
 
    if (x % std_size_el.width_el)
       mem_offset_B += AIL_PAGESIZE;
@@ -1304,15 +1299,18 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On M5,
-    * wait for completion before changing any mapping: no GPU work there waits
-    * on the host (event waits don't poll, see hk_event_wait_polls), so inputs
-    * that are already submitted complete without host action. Where the GPU
-    * polls for a host vkSetEvent (G17P), this wait could block the thread
+    * fences to a later GPU submit cannot order these host updates. On M5, G16G,
+    * G15S, and G15G, wait for completion before changing any mapping: no GPU work there
+    * waits on the host (event waits don't poll, see hk_event_wait_polls), so
+    * inputs that are already submitted complete without host action. Where the
+    * GPU polls for a host vkSetEvent (G17P), this wait could block the thread
     * that would set it. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_g17_m5(device->dev.chip)) {
+   while (agx_chip_g17_m5(device->dev.chip) ||
+          device->dev.chip == AGX_CHIP_G16G ||
+          device->dev.chip == AGX_CHIP_G15S ||
+          device->dev.chip == AGX_CHIP_G15G) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -1499,15 +1497,21 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
 static void
 hk_queue_restart_sync(struct hk_queue *queue)
 {
-   const struct hk_sync_queue old = queue->sync;
+   const bool exact_prior = queue->sync.exact_prior;
+   const bool serialize = queue->sync.serialize;
+   const bool stage_overlap = queue->sync.stage_overlap;
+   const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
+   const bool direct_single_footprints = queue->sync.direct_single_footprints;
+   const bool load_hazard_frag = queue->sync.load_hazard_frag;
+
    memset(&queue->sync, 0, sizeof(queue->sync));
    queue->gpu_wait_generation++;
-   queue->sync.exact_prior = old.exact_prior;
-   queue->sync.serialize = old.serialize;
-   queue->sync.stage_overlap = old.stage_overlap;
-   queue->sync.precise_tile_evictions = old.precise_tile_evictions;
-   queue->sync.direct_single_footprints = old.direct_single_footprints;
-   queue->sync.load_hazard_frag = old.load_hazard_frag;
+   queue->sync.exact_prior = exact_prior;
+   queue->sync.serialize = serialize;
+   queue->sync.stage_overlap = stage_overlap;
+   queue->sync.precise_tile_evictions = precise_tile_evictions;
+   queue->sync.direct_single_footprints = direct_single_footprints;
+   queue->sync.load_hazard_frag = load_hazard_frag;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    queue->sib.used = false;
@@ -2061,6 +2065,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool has_compute_res =
       agx_chip_g17_m5(dev->dev.chip) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+   const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
    const bool has_render_res =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
    const bool same_submit = submit == original;
@@ -2097,7 +2102,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
          } else {
             est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 sizeof(struct drm_asahi_cmd_compute_g18);
+                                 (has_g18_compute_res
+                                     ? sizeof(struct drm_asahi_cmd_compute_g18)
+                                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
             if (native_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
@@ -2149,7 +2156,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                 queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
                 submit->command_buffer_count, false, false, 0, NULL,
                 &tail_raised))
-            return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+            return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
          if (tail_raised) {
             uint64_t sq_pt = MAX2(queue->drm.last_sq_point[HK_SYNC_VDM],
                                   queue->drm.last_sq_point[HK_SYNC_CDM]);
@@ -2354,16 +2361,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    /* What a refused submission must undo (hk_drm_submit_refusal()): the
     * queue's synchronization state, its timeline cursor and its sibling
-    * rotation. Only where the kernel can refuse without touching the outputs:
-    * saving the state costs about 0.5 us per submission. Sparse binds are
-    * already done by now, and virtio's host answers for its own kernel. */
+    * rotation. Only where the kernel can refuse without touching the outputs.
+    * Sparse binds are already done by now, and virtio's host answers for its
+    * own kernel. */
    const bool may_refuse =
       !bound && !dev->dev.is_virtio &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
-   if (may_refuse)
-      memcpy(&queue->sync_undo, &queue->sync, sizeof(queue->sync));
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -2375,7 +2380,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Asahi queue timeline overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis queue timeline overflow");
    }
    const uint64_t first_chunk_point = queue->drm.timeline_value + 1;
    queue->drm.timeline_value += point_count;
@@ -2579,6 +2584,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
    bool tail_raised = false;
+   if (may_refuse)
+      hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    const bool sync_ok = !resolve || hk_sync_resolve_submit_ex(queue,
                           (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -2586,6 +2593,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                           chain_first, completed,
                           need_resolved ? queue->sync_resolved.data : NULL,
                           &tail_raised);
+   if (may_refuse)
+      hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
       memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
@@ -2594,7 +2603,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
 
    /* The deferred host flush follows the first scopes of the dependencies
@@ -2615,7 +2624,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
 
    /* Sibling kernel queues (hk_queue::sib): an eligible submission takes the
@@ -2757,7 +2766,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
             free(syncs_heap);
             return vk_device_set_lost(&dev->vk,
-                                      "Asahi serialization ordinal overflow");
+                                      "Borealis serialization ordinal overflow");
          }
          assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
                 header.vdm_barrier <= nr_vdm);
@@ -2846,26 +2855,21 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];
                cmd.prior_cdm = command_prior[HK_SYNC_CDM];
             }
-            if (dev->dev.chip == AGX_CHIP_G18G) {
-               /* G18 kernels consume the versioned resource suffix on
-                * every compute command (agx_batch.c's extended payload).
-                * The G18 kernel never advertises
+            struct drm_asahi_cmd_compute_g18 g18;
+            struct drm_asahi_cmd_header g18_header = header;
+            if (hk_drm_compute_command_g18_pack(dev->dev.params.features,
+                                                &cmd.legacy,
+                                                &cs->g18_compute_resources,
+                                                &g18, &g18_header.size)) {
+               /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
+                * accept the 264-byte payload carrying the versioned resource
+                * suffix. They never advertise
                 * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so
-                * queue->sync.exact_prior is always false here and the
-                * legacy (non-prior) command carries everything the G18
-                * UAPI accepts (w7Q PR-10 finding 4). */
-               struct drm_asahi_cmd_compute_g18 g18 = {
-                  .base.legacy = cmd.legacy,
-                  .resources = cs->g18_compute_resources,
-               };
-               g18.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
-               if (!g18.resources.version)
-                  g18.resources.version = 1;
-               struct drm_asahi_cmd_header g18_header = header;
-               g18_header.size = sizeof(g18);
+                * queue->sync.exact_prior is always false here. Without the
+                * feature bit, fall through and send the plain compute command. */
                util_dynarray_append(payload, g18_header);
                util_dynarray_append_array(payload, uint8_t, &g18,
-                                          sizeof(g18));
+                                          g18_header.size);
                nr_cdm++;
                continue;
             }
@@ -3187,7 +3191,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
          free(syncs_heap);
          return vk_device_set_lost(&dev->vk,
-                                   "Asahi serialization ordinal overflow");
+                                   "Borealis serialization ordinal overflow");
       }
       assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
              header.vdm_barrier <= nr_vdm);
@@ -3283,7 +3287,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                      "DRM_IOCTL_ASAHI_SUBMIT failed: %s",
                                      vk_Result_to_str(result));
       } else {
-         memcpy(&queue->sync, &queue->sync_undo, sizeof(queue->sync));
+         hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
@@ -6081,7 +6085,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    }
 
    const bool pair_safe =
-      agx_chip_native_or_m5(dev->dev.chip) && compute_pair_submit_safe(submit);
+      hk_compute_pair_fusion_chip(dev->dev.chip) &&
+      compute_pair_submit_safe(submit);
    if (pair_safe) {
       for (unsigned i = 0; i < n; ++i) {
          if (members[i].cs && hk_compute_pair_stream_eligible(members[i].cs)) {
@@ -8590,7 +8595,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (!why && resources + bs->render_resources.size >
                         UINT16_MAX - sizeof(struct drm_asahi_render_program_v2))
             why = "render resources";
-         if (!why && (stamps & hk_render_pack_stamp_slots(bs)))
+         if (!why && !hk_render_pack_stamps_compatible(
+                        stamps, hk_render_pack_stamp_slots(bs)))
             why = "timestamp slot";
          const uint64_t target =
             why ? 0 : hk_render_pack_link_target(dev, cmds[b], bs);
@@ -9589,6 +9595,35 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
    vk_queue_set_emulated(&queue->vk, backing);
 }
 
+enum drm_asahi_priority
+hk_queue_resolve_drm_priority(enum agx_chip chip,
+                              const VkDeviceQueueCreateInfo *pCreateInfo,
+                              uint32_t index_in_family)
+{
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
+   const VkQueueGlobalPriorityKHR priority =
+      priority_info ? priority_info->globalPriority
+                    : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+   enum drm_asahi_priority drm_priority = translate_priority(priority);
+
+   /* On native AGX3 (G15, G16G, G17P) and M5, quantize relative priorities to
+    * the two unprivileged classes; these backends map LOW, MEDIUM and HIGH to
+    * distinct scheduling policies. Vulkan queues of one class past the
+    * device's budget share kernel queues (hk_queue_share()), and the class is
+    * then the only scheduling distinction left between them. Elsewhere
+    * relative priorities stay a hint, as the spec allows. An explicit global
+    * class takes precedence. No scheduling work is needed during submission.
+    */
+   if (agx_chip_native_or_m5(chip) && !priority_info &&
+       pCreateInfo->pQueuePriorities &&
+       pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
+      drm_priority = DRM_ASAHI_PRIORITY_LOW;
+
+   return drm_priority;
+}
+
 static VkResult
 hk_queue_create(struct hk_device *dev,
                 const VkDeviceQueueCreateInfo *pCreateInfo,
@@ -9606,36 +9641,19 @@ hk_queue_create(struct hk_device *dev,
 
    list_inithead(&queue->cmd_pending);
 
-   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
-      vk_find_struct_const(pCreateInfo->pNext,
-                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
-   const VkQueueGlobalPriorityKHR priority =
-      priority_info ? priority_info->globalPriority
-                    : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
-
    /* The kernel reserves REALTIME on every GPU, so refuse it up front. HIGH
     * goes to the kernel on every chip: whether the GPU backend schedules it
     * and whether the caller may use it (CAP_SYS_NICE or DRM master) are the
     * kernel's decisions, and hk_queue_ensure_drm reports a refusal as
     * VK_ERROR_NOT_PERMITTED.
     */
-   enum drm_asahi_priority drm_priority = translate_priority(priority);
+   const enum drm_asahi_priority drm_priority =
+      hk_queue_resolve_drm_priority(dev->dev.chip, pCreateInfo,
+                                    index_in_family);
    if (drm_priority == DRM_ASAHI_PRIORITY_REALTIME) {
       vk_free(&dev->vk.alloc, queue);
       return VK_ERROR_NOT_PERMITTED_KHR;
    }
-
-   /* On M5, quantize relative priorities to the two unprivileged classes;
-    * this mapping was qualified with the M5 snapshot. Vulkan queues of one
-    * class past the device's budget share kernel queues (hk_queue_share()),
-    * and the class is then the only scheduling distinction left between
-    * them. Elsewhere relative priorities stay a hint, as the spec allows. An
-    * explicit global class takes precedence. No scheduling work is needed
-    * during submission.
-    */
-   if (agx_chip_g17_m5(dev->dev.chip) && !priority_info &&
-       pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
-      drm_priority = DRM_ASAHI_PRIORITY_LOW;
 
    /* Only the kicker thread submits to a kick queue. Keep it out of
     * application queue walks, including while it is being initialized. */

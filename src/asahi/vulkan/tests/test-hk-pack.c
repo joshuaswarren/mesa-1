@@ -1403,6 +1403,15 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -1674,6 +1683,22 @@ test_compute_pair_stream_safety(void)
 
    cs = base; cs.query_access = true;
    T("compute_pair rejects query_access", !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.query_access_untracked = true;
+   T("compute_pair rejects query_access_untracked",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.query_access_ranges.size = sizeof(struct hk_query_access_range);
+   T("compute_pair rejects query_access_ranges",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.imm_write_query_untracked = true;
+   T("compute_pair rejects imm_write_query_untracked",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.imm_write_query_ranges.size = sizeof(struct hk_query_access_range);
+   T("compute_pair rejects imm_write_query_ranges",
+     !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.query_reset_pending = true;
    T("compute_pair rejects query_reset_pending", !hk_compute_pair_stream_eligible(&cs));
@@ -2349,11 +2374,59 @@ test_query_reset_packing(void)
       T(Q("adjacent query-reset and plain compute runs pack separately"),
         runs_are(runs, count, 2, (unsigned[]){0, 2}, (unsigned[]){2, 2}));
 
-      /* Packing folds has_gpu_query_reset and preserves HK_SYNC_ALL tail cuts. */
+      /* Packing folds has_gpu_query_reset, query_access, query_access_untracked,
+       * and query_access_ranges so packed query-reset packets keep accurate
+       * conflict detection against pending host retirement stamps. */
+      hk_cs_note_query_range(first_cs(six[0]), 41, 0, 16);
+      hk_cs_note_query_range(first_cs(six[1]), 42, 32, 8);
+      first_cs(six[4])->query_access_untracked = true;
       struct hk_cs *pcs = NULL;
       struct hk_cmd_buffer *pkt = pack(six, 6, &pcs);
       T(Q("packed query-reset packet propagates has_gpu_query_reset"),
         pkt->sync.has_gpu_query_reset);
+      T(Q("packed query-reset packet propagates query_access and untracked"),
+        pcs->query_access && pcs->query_access_untracked);
+      const unsigned n_ranges = util_dynarray_num_elements(
+         &pcs->query_access_ranges, struct hk_query_access_range);
+      const struct hk_query_access_range *r0 =
+         n_ranges >= 1 ? util_dynarray_element(&pcs->query_access_ranges,
+                                               struct hk_query_access_range, 0)
+                       : NULL;
+      const struct hk_query_access_range *r1 =
+         n_ranges >= 2 ? util_dynarray_element(&pcs->query_access_ranges,
+                                               struct hk_query_access_range, 1)
+                       : NULL;
+      T(Q("packed query-reset packet folds member query_access_ranges"),
+        n_ranges == 2 && r0->handle == 41 && r0->start_B == 0 && r0->end_B == 16 &&
+           r1->handle == 42 && r1->start_B == 32 && r1->end_B == 40);
+      util_dynarray_fini(&first_cs(six[0])->query_access_ranges);
+      util_dynarray_fini(&first_cs(six[1])->query_access_ranges);
+      util_dynarray_fini(&pcs->query_access_ranges);
+
+      /* Non-query-reset compute members carrying query access metadata must
+       * not be admitted into plain compute packs. */
+      struct hk_cmd_buffer *qplain = plain(1);
+      struct hk_cs *qs = first_cs(qplain);
+      qs->query_access_untracked = true;
+      T(Q("plain compute CB with query_access_untracked is rejected"),
+        !member(qplain, false));
+      qs->query_access_untracked = false;
+
+      hk_cs_note_query_range(qs, 55, 8, 8);
+      T(Q("plain compute CB with query_access_ranges is rejected"),
+        !member(qplain, false));
+      util_dynarray_fini(&qs->query_access_ranges);
+
+      qs->imm_write_query_untracked = true;
+      T(Q("plain compute CB with imm_write_query_untracked is rejected"),
+        !member(qplain, false));
+      qs->imm_write_query_untracked = false;
+
+      hk_cs_note_imm_write_query_range(qs, 56, 16, 8);
+      T(Q("plain compute CB with imm_write_query_ranges is rejected"),
+        !member(qplain, false));
+      util_dynarray_fini(&qs->imm_write_query_ranges);
+
       bool all_cuts = true;
       u_foreach_bit(k, HK_SYNC_ALL) {
          if (pkt->sync.req[k][HK_SYNC_CDM].cut != pcs)
@@ -2426,6 +2499,247 @@ test_query_reset_packing(void)
    chip = saved_chip;
 }
 
+static void
+test_hazard_invalid_next_interval(void)
+{
+   struct hk_pack_hazard_state st = {0};
+   struct hk_pack_footprint wr = {
+      .known = true,
+      .num_writes = 1,
+      .writes = {{.handle = 1, .start = 0, .end = 64}},
+   };
+
+   /* Invalid next_fp read interval (handle == 0) must fail closed to STRONG,
+    * not silently elide the barrier. */
+   hk_pack_hazard_record(&st, &wr, false);
+   struct hk_pack_footprint bad_zero_handle = {
+      .known = true,
+      .num_reads = 1,
+      .reads = {{.handle = 0, .start = 0, .end = 64}},
+   };
+   T("hazard decide fails closed on zero-handle read interval",
+     hk_pack_hazard_decide(&st, &bad_zero_handle, true) ==
+        HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0 && !st.write_unknown);
+
+   /* Empty/inverted read interval (start >= end) must fail closed to STRONG. */
+   hk_pack_hazard_record(&st, &wr, false);
+   struct hk_pack_footprint bad_empty_read = {
+      .known = true,
+      .num_reads = 1,
+      .reads = {{.handle = 2, .start = 64, .end = 64}},
+   };
+   T("hazard decide fails closed on empty read interval",
+     hk_pack_hazard_decide(&st, &bad_empty_read, true) ==
+        HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+
+   /* Inverted write interval (start > end) must also fail closed to STRONG. */
+   hk_pack_hazard_record(&st, &wr, false);
+   struct hk_pack_footprint bad_inv_write = {
+      .known = true,
+      .num_writes = 1,
+      .writes = {{.handle = 2, .start = 128, .end = 64}},
+   };
+   T("hazard decide fails closed on inverted write interval",
+     hk_pack_hazard_decide(&st, &bad_inv_write, true) ==
+        HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+}
+
+static void
+test_footprint_and_state_oob(void)
+{
+   /* Out-of-bounds footprint counts must fail closed without OOB reads. */
+   struct hk_pack_hazard_state st = {0};
+   struct hk_pack_footprint oob_wr = {
+      .known = true,
+      .num_writes = HK_PACK_FOOTPRINT_MAX_WRITES + 1,
+   };
+   hk_pack_hazard_record(&st, &oob_wr, false);
+   T("hazard record fails closed on OOB num_writes",
+     st.write_unknown && st.read_unknown);
+
+   hk_pack_hazard_reset_all(&st);
+   struct hk_pack_footprint oob_rd = {
+      .known = true,
+      .num_reads = HK_PACK_FOOTPRINT_MAX_READS + 1,
+   };
+   T("hazard decide fails closed on OOB num_reads",
+     hk_pack_hazard_decide(&st, &oob_rd, true) == HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+
+   /* Corrupted state count must also fail closed without OOB reads. */
+   hk_pack_hazard_reset_all(&st);
+   st.num_dirty_writes = HK_PACK_HAZARD_MAX_INTERVALS + 1;
+   struct hk_pack_footprint clean_fp = {.known = true};
+   T("hazard decide fails closed on OOB num_dirty_writes",
+     hk_pack_hazard_decide(&st, &clean_fp, true) == HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+
+   /* Liveness backward step must reset dead set on OOB footprint counts. */
+   struct hk_pack_liveness_state lst = {0};
+   const struct hk_pack_interval iv = {.handle = 1, .start = 0, .end = 64};
+   hk_pack_liveness_add_overwrite(&lst, &iv);
+   T("liveness seeded before OOB step", hk_pack_liveness_covers(&lst, &iv));
+   hk_pack_liveness_step_backward(&lst, &oob_wr);
+   T("liveness step_backward resets on OOB num_writes",
+     lst.num_dead == 0 && !hk_pack_liveness_covers(&lst, &iv));
+
+   lst.num_dead = HK_PACK_LIVENESS_MAX_INTERVALS + 1;
+   T("liveness covers returns false on OOB num_dead",
+     !hk_pack_liveness_covers(&lst, &iv));
+   hk_pack_liveness_add_overwrite(&lst, &iv);
+   T("liveness add_overwrite resets OOB num_dead",
+     lst.num_dead == 1 && hk_pack_liveness_covers(&lst, &iv));
+   lst.num_dead = HK_PACK_LIVENESS_MAX_INTERVALS + 1;
+   hk_pack_liveness_kill_read(&lst, &iv);
+   T("liveness kill_read resets OOB num_dead", lst.num_dead == 0);
+}
+
+static void
+test_plan_overhead_underflow(void)
+{
+   struct hk_cmd_buffer *cbs[2] = {plain(1), plain(1)};
+   struct hk_pack_member members[2];
+   struct hk_sync_queue sq = {0};
+   hk_pack_describe_submit(members, device(), &sq, cbs, 2, terminate, false);
+
+   /* limits->overhead > UINT32_MAX must not underflow UINT32_MAX - overhead. */
+   const struct hk_pack_limits huge_overhead = {
+      .max_attachments = 16,
+      .overhead = (size_t)UINT32_MAX + 64u,
+   };
+   struct hk_pack_run runs[2] = {0};
+   unsigned packed = 99;
+   size_t total = 99;
+   T("plan rejects overhead > UINT32_MAX without underflow",
+     hk_pack_plan(members, 2, &huge_overhead, runs, &packed, &total) == 0 &&
+        packed == 0 && total == 0);
+
+   /* limits->overhead == UINT32_MAX leaves 0 bytes for stream body. */
+   const struct hk_pack_limits max_overhead = {
+      .max_attachments = 16,
+      .overhead = UINT32_MAX,
+   };
+   T("plan rejects overhead == UINT32_MAX with non-empty members",
+     hk_pack_plan(members, 2, &max_overhead, runs, &packed, &total) == 0 &&
+        packed == 0 && total == 0);
+}
+
+static void
+test_obs_pending_underflow(void)
+{
+   const uint64_t ms = 1000000ull;
+   struct hk_pack_obs_entry entries[1] = {{
+      .hash = 0x5555,
+      .pending_pt = 10,
+      .submit_ns = 1000 * ms,
+      .cb_count = 2,
+      .loop_count = 2,
+   }};
+   uint32_t pending = 0;
+   uint64_t epoch = 0;
+   hk_pack_obs_retire_entries(entries, 1, &pending, &epoch, 10, 10, 1020 * ms,
+                              1050 * ms);
+   T("obs retire saturates obs_pending at 0 without underflow to UINT32_MAX",
+     entries[0].pending_pt == 0 && pending == 0);
+}
+
+static void
+test_run_member_invalid_stream_ptrs(void)
+{
+   struct hk_device *dev = device();
+   struct hk_cmd_buffer *c = plain(1);
+   struct hk_cs *s = first_cs(c);
+   void *saved_start = s->start;
+   void *saved_current = s->current;
+
+   /* NULL terminate must return NULL, not SIGSEGV in memcmp(). */
+   T("run_member rejects NULL terminate",
+     hk_pack_run_member(dev, c, NULL, false) == NULL);
+
+   /* NULL cs->start with non-NULL cs->current must return NULL, not accept
+    * the stream with end - NULL > terminate_size. */
+   s->start = NULL;
+   T("run_member rejects NULL cs->start",
+     hk_pack_run_member(dev, c, terminate, false) == NULL);
+
+   /* Inverted cs->current < cs->start must return NULL. */
+   s->start = saved_current;
+   s->current = saved_start;
+   T("run_member rejects cs->current < cs->start",
+     hk_pack_run_member(dev, c, terminate, false) == NULL);
+
+   s->start = saved_start;
+   s->current = saved_current;
+}
+
+static void
+test_pack_null_guards(void)
+{
+   struct hk_device *dev = device();
+   struct hk_cmd_buffer *c = plain(1);
+   struct hk_cmd_buffer *null_cmds[1] = {NULL};
+   struct hk_pack_member members[2] = {0};
+   struct hk_pack_run runs[2] = {0};
+   struct hk_sync_queue sq = {0};
+   const struct hk_pack_limits lim = {.max_attachments = 16, .overhead = 64};
+   unsigned packed = 7;
+   size_t total = 7;
+   uint32_t pending = 0;
+   uint64_t epoch = 0;
+
+   T("cdm_terminate rejects NULL out",
+     hk_pack_cdm_terminate(AGX_CHIP_G16G, NULL) == 0 &&
+        hk_pack_cdm_terminate(AGX_CHIP_G13G, NULL) == 0);
+   T("boundary rejects NULL dev",
+     hk_pack_boundary(NULL) == HK_PACK_BOUNDARY_NONE);
+   T("cacheable_cmd rejects NULL cmd", !hk_pack_cacheable_cmd(NULL));
+   T("run_member rejects NULL dev/cmd",
+     hk_pack_run_member(NULL, c, terminate, false) == NULL &&
+        hk_pack_run_member(dev, NULL, terminate, false) == NULL);
+   T("describe_submit rejects NULL args and NULL cmd entries",
+     hk_pack_describe_submit(NULL, dev, &sq, &c, 1, terminate, false) == 0 &&
+        hk_pack_describe_submit(members, NULL, &sq, &c, 1, terminate, false) ==
+           0 &&
+        hk_pack_describe_submit(members, dev, NULL, &c, 1, terminate, false) ==
+           0 &&
+        hk_pack_describe_submit(members, dev, &sq, NULL, 1, terminate, false) ==
+           0 &&
+        hk_pack_describe_submit(members, dev, &sq, &c, 1, NULL, false) == 0 &&
+        hk_pack_describe_submit(members, dev, &sq, null_cmds, 1, terminate,
+                                false) == 0 &&
+        members[0].cs == NULL);
+   T("plan rejects NULL args",
+     hk_pack_plan(NULL, 1, &lim, runs, &packed, &total) == 0 &&
+        packed == 0 && total == 0 &&
+        hk_pack_plan(members, 1, NULL, runs, &packed, &total) == 0 &&
+        hk_pack_plan(members, 1, &lim, NULL, &packed, &total) == 0 &&
+        hk_pack_plan(members, 1, &lim, runs, NULL, &total) == 0 &&
+        hk_pack_plan(members, 1, &lim, runs, &packed, NULL) == 0);
+   T("account_dispatch_work accepts NULL work_out",
+     !hk_pack_account_dispatch_work_eff_limit(64, 16, false, 0,
+                                              HK_PACK_MAX_STATIC_WORK, NULL) &&
+        hk_pack_account_dispatch_work_limit(64, 16, true, UINT64_MAX,
+                                            HK_PACK_MAX_STATIC_WORK, NULL));
+   T("add_bo rejects NULL bos", !hk_pack_add_bo(NULL, NULL));
+   T("hazard/liveness/obs helpers tolerate NULL",
+     hk_pack_hazard_decide(NULL, NULL, true) == HK_PACK_BOUNDARY_STRONG &&
+        !hk_pack_liveness_covers(NULL, NULL));
+   hk_pack_hazard_reset_all(NULL);
+   hk_pack_hazard_record(NULL, NULL, false);
+   hk_pack_liveness_reset(NULL);
+   hk_pack_liveness_add_overwrite(NULL, NULL);
+   hk_pack_liveness_kill_read(NULL, NULL);
+   hk_pack_liveness_step_backward(NULL, NULL);
+   hk_pack_obs_retire_entries(NULL, 1, &pending, &epoch, 10, 10, 1000, 1000);
+   hk_pack_obs_retire_entries(NULL, 0, NULL, NULL, 10, 10, 1000, 1000);
+   hk_pack_fold_member(NULL, NULL, NULL, NULL, true, NULL);
+   hk_pack_finish_sync(NULL, NULL);
+   hk_pack_relocate_sync(NULL, NULL, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2433,6 +2747,28 @@ main(int argc, char **argv)
    test_context = ralloc_context(NULL);
    if (!test_context)
       return EXIT_FAILURE;
+   if (argc > 1 && !negctl) {
+      if (!strcmp(argv[1], "--check-hazard-invalid-interval"))
+         test_hazard_invalid_next_interval();
+      else if (!strcmp(argv[1], "--check-footprint-oob"))
+         test_footprint_and_state_oob();
+      else if (!strcmp(argv[1], "--check-overhead-underflow"))
+         test_plan_overhead_underflow();
+      else if (!strcmp(argv[1], "--check-obs-underflow"))
+         test_obs_pending_underflow();
+      else if (!strcmp(argv[1], "--check-null-stream-ptrs"))
+         test_run_member_invalid_stream_ptrs();
+      else if (!strcmp(argv[1], "--check-null-guards"))
+         test_pack_null_guards();
+      else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         ralloc_free(test_context);
+         return EXIT_FAILURE;
+      }
+      printf("%u tests, %u failures\n", tests, failures);
+      ralloc_free(test_context);
+      return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+   }
    test_loop_work_scaling();
    if (negctl) {
       test_packet_reuse(true);
@@ -2828,6 +3164,12 @@ main(int argc, char **argv)
    test_pack_relocate_sync(true);
    test_span_pool_policy();
    test_query_reset_packing();
+   test_hazard_invalid_next_interval();
+   test_footprint_and_state_oob();
+   test_plan_overhead_underflow();
+   test_obs_pending_underflow();
+   test_run_member_invalid_stream_ptrs();
+   test_pack_null_guards();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

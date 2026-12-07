@@ -247,6 +247,14 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
 
    agx_resource_setup(dev, rsc);
 
+   /* An import can never move to another BO, so binding it as a writable
+    * shader image must not need the reallocation in agx_decompress(). That
+    * would leave the dma-buf behind. An uncompressed layout can be written as
+    * is, so mark it writeable up front, as the Vulkan driver marks every
+    * uncompressed image.
+    */
+   rsc->layout.writeable_image = !rsc->layout.compressed;
+
    if (rsc->layout.tiling == AIL_TILING_LINEAR) {
       rsc->layout.linear_stride_B = whandle->stride;
       rsc->layout.level_offsets_B[0] = whandle->offset;
@@ -482,12 +490,9 @@ agx_twiddled_allowed(const struct agx_resource *pres)
 
 /* G17P depth: a private, single-level Z32_FLOAT or Z16_UNORM depth buffer,
  * including the separated Z32_FLOAT plane of Z32F_S8 and Z24S8. Single-layer
- * 1x/2x/4x 2D targets are admitted across AGX_CHIP_G17P (matching Borealis for
- * Z16/Z32F 2D). Single-sample 2D arrays are currently gated to A18 Pro
- * (AGX_CHIP_ID_A18_PRO), where the layered ZLS, Gen9 compressed 2D-array
- * texture, and per-layer compressed 2D PBE paths have been verified on
- * hardware (Borealis currently gates depth arrays to M4 Pro; M4 Pro/Max can be
- * enabled here once their Gallium layered runs are collected).
+ * 1x/2x/4x 2D targets and single-sample 2D arrays are admitted across chips
+ * with AGX_CAP_GEN9_2D_COMPRESSION (where layered ZLS, Gen9 compressed 2D
+ * textures, and per-layer compressed 2D PBE paths are qualified).
  *
  * The width0/height0 >= 16 check is intentionally in pixels (stricter than
  * ail_can_compress(), which measures in samples at 2x/4x) so sub-16px
@@ -1780,6 +1785,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -1870,7 +1877,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
    if (!new_res) {
-      mesa_loge("asahi: no memory to reallocate a resource");
+      mesa_loge("aurora: no memory to reallocate a resource");
       return false;
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
@@ -2149,11 +2156,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
    /* Neither AGX3 generation publishes the ISP's depth/stencil dimensions the
     * way AGX2 does, and the two do not agree with each other either, so take
-    * the packing from the shared witness rather than the AGX2 struct. The
-    * Gallium path had been publishing G17P's 15-bit pair on G17G, which the
-    * kernel's M5 depth admission refused as soon as a render actually carried
-    * a depth attachment. */
-   if (dev->chip == AGX_CHIP_G18G || dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) {
+    * the packing from the shared witness rather than the AGX2 struct. Every
+    * AGX3 path (native AGX3 including G15/G16/G17P, HAL300 M5, and G18G)
+    * shares agx_zls_pixels(), matching Honeykrisp. */
+   if (agx_chip_agx3_path(dev->chip)) {
       c->isp_zls_pixels =
          agx_zls_pixels(dev->chip, c->width_px, c->height_px, c->depth.base,
                         c->depth.comp_base, c->stencil.base,
@@ -2277,6 +2283,14 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    agx_flush_all(ctx, "Gallium flush");
+
+   /* On async-submit queues, retire any already-completed batches so fence
+    * error statuses are observed promptly even when a flush submits no new
+    * work. */
+   if (ctx->async_submit) {
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
+   }
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -2966,6 +2980,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
 
       if (aligned_16) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill_uint4(batch, agx_2d(size / 16, 1), AGX_BARRIER_ALL,
@@ -2974,6 +2990,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,

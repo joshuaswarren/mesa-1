@@ -190,9 +190,9 @@ TEST_F(AGX3PackBinary, MeshExportFencesUseExactLivePhaseMasks)
  * the GEN1 fence. */
 TEST_F(AGX3PackBinary, G16GMeshExportPacksAsG17P)
 {
-   std::vector<uint8_t> codes[3];
-   const agx_chip chips[3] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15S};
-   for (unsigned i = 0; i < 3; ++i) {
+   std::vector<uint8_t> codes[4];
+   const agx_chip chips[4] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15S, AGX_CHIP_G16S};
+   for (unsigned i = 0; i < 4; ++i) {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
       key.dev.chip = chips[i];
       b->shader->stage = MESA_SHADER_MESH;
@@ -209,11 +209,12 @@ TEST_F(AGX3PackBinary, G16GMeshExportPacksAsG17P)
       agx_fence_uvb_gen1(b, AGX_MESH_EXPORT_FENCE_VERTEX_BATCH);
       agx_store_uvb_m5(b, desc, 0);
       agx_stop(b);
-      /* G15S refuses the program. */
-      codes[i] = pack(b, chips[i] != AGX_CHIP_G15S);
+      /* Non-admitted AGX3B chip (G16S) refuses the program. */
+      codes[i] = pack(b, chips[i] != AGX_CHIP_G16S);
    }
    ASSERT_FALSE(codes[0].empty());
    EXPECT_EQ(codes[0], codes[1]);
+   EXPECT_EQ(codes[0], codes[2]);
 }
 
 /* An in-place 32-bit NOT whose halves come from two loads in flight waits on
@@ -235,6 +236,102 @@ TEST_F(AGX3PackBinary, InPlaceNotWaitingOnTwoSlotsPacks)
                     agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
    agx_stop(b);
    EXPECT_FALSE(pack(b).empty());
+}
+
+TEST_F(AGX3PackBinary, BittestSelectRetiresMultiSlotWaits)
+{
+   for (bool negate : {false, true}) {
+      SCOPED_TRACE(negate);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      const agx_index base = agx_register(8, AGX_SIZE_64);
+      const agx_index quad = agx_register(94, AGX_SIZE_32);
+      const agx_index a = agx_register(90, AGX_SIZE_32);
+      const agx_index c = agx_register(92, AGX_SIZE_32);
+      const agx_index dst = agx_register(98, AGX_SIZE_32);
+
+      /* Three coherent device loads stay on distinct scoreboard slots (not
+       * batched), giving bittest_select_agx3 a 3-slot wait that ep 22/27
+       * cannot carry natively without retiring the extra slots. */
+      agx_instr *l0 = agx_device_load_to(b, quad, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l0->coherent = true;
+      agx_instr *l1 = agx_device_load_to(b, a, base, agx_immediate(4),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l1->coherent = true;
+      agx_instr *l2 = agx_device_load_to(b, c, base, agx_immediate(8),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l2->coherent = true;
+      agx_bittest_select_agx3_to(b, dst, quad, negate ? agx_neg(a) : a, c, 1);
+      agx_device_store(b, dst, base, agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+
+      /* Both retired slots (bit 0 for quad, bit 1 for a) must emit single-bit
+       * 32-bit identity carriers before bittest_select_agx3 carries bit 2. */
+      const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+      const uint16_t s0[] = {(uint16_t)quad.value, (uint16_t)quad.value};
+      const uint16_t s1[] = {(uint16_t)a.value, (uint16_t)a.value};
+      uint8_t id0[AGX3_ALU_MAX_LENGTH], id1[AGX3_ALU_MAX_LENGTH];
+      uint8_t len0 = 0, len1 = 0;
+      ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                   quad.value, s0, hints, 1u << 0, id0, &len0));
+      ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                   a.value, s1, hints, 1u << 1, id1, &len1));
+      EXPECT_NE(std::search(code.begin(), code.end(), id0, id0 + len0),
+                code.end());
+      EXPECT_NE(std::search(code.begin(), code.end(), id1, id1 + len1),
+                code.end());
+   }
+}
+
+TEST_F(AGX3PackBinary, BittestSelectSplitHalfProducersNarrowCarrier)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   const agx_index base = agx_register(8, AGX_SIZE_64);
+   const agx_index quad = agx_register(94, AGX_SIZE_32);
+   const agx_index a_lo = agx_register(90, AGX_SIZE_16);
+   const agx_index a_hi = agx_register(91, AGX_SIZE_16);
+   const agx_index a = agx_register(90, AGX_SIZE_32);
+   const agx_index c = agx_register(92, AGX_SIZE_32);
+   const agx_index dst = agx_register(98, AGX_SIZE_32);
+
+   /* Two independent coherent 16-bit loads write the two halves of 32-bit `a`
+    * on distinct scoreboard slots (slot 1 -> h90, slot 2 -> h91). Retiring
+    * slot 1 must emit a 16-bit carrier on h90 alone, never a 32-bit carrier
+    * touching h91 while slot 2 is still pending. */
+   agx_instr *l0 = agx_device_load_to(b, a_lo, base, agx_immediate(0),
+                                      AGX_FORMAT_I16, 1, 0, false);
+   l0->coherent = true;
+   agx_instr *l1 = agx_device_load_to(b, a_hi, base, agx_immediate(2),
+                                      AGX_FORMAT_I16, 1, 0, false);
+   l1->coherent = true;
+   agx_bittest_select_agx3_to(b, dst, quad, a, c, 1);
+   agx_device_store(b, dst, base, agx_immediate(16),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty());
+
+   const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+   const uint16_t s_lo[] = {(uint16_t)a_lo.value, (uint16_t)a_lo.value};
+   uint8_t id16[AGX3_ALU_MAX_LENGTH], id32[AGX3_ALU_MAX_LENGTH];
+   uint8_t len16 = 0, len32 = 0;
+   ASSERT_TRUE(agx3_alu_bit_reg16(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                  a_lo.value, s_lo, hints, 1u << 0, id16, &len16));
+   ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                a.value, s_lo, hints, 1u << 0, id32, &len32));
+   EXPECT_NE(std::search(code.begin(), code.end(), id16, id16 + len16),
+             code.end());
+   EXPECT_EQ(std::search(code.begin(), code.end(), id32, id32 + len32),
+             code.end());
 }
 
 TEST_F(AGX3PackBinary, MeshExportFenceDrainsBothPendingR0Halves)
@@ -21946,5 +22043,111 @@ TEST_F(AGX3PackBinary, ComputeKeepsSampleWaitAfterIndependentAlu)
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+   }
+}
+
+TEST(AGX3Scoreboard, BreakEdgesRetainOnlyLiveGenerations)
+{
+   for (unsigned slots : {6u, 8u}) {
+      for (bool nested : {false, true}) {
+         for (bool can_break : {false, true}) {
+            struct agx3_slot_instr loop = {}, arm = {}, close = {};
+            struct agx3_slot_instr load = {}, branch = {}, read = {};
+            struct agx3_slot_instr backedge = {}, exit = {};
+            loop.cf_push = 1;
+            loop.cf_loop = true;
+            arm.cf_push = 1;
+            arm.cf_arm = true;
+            close.cf_pop = 1;
+            load.is_async = true;
+            load.preferred_slot = slots;
+            load.nr_dsts = 1;
+            load.dst[0] = 32;
+            branch.nr_srcs = 1;
+            branch.src[0] = 40;
+            if (can_break)
+               branch.cf_break = nested ? 2 : 1;
+            read.nr_srcs = 1;
+            read.src[0] = 32;
+            backedge.cf = AGX3_SLOT_CF_DRAIN;
+            exit.cf_pop = 1;
+
+            /* Both masks are possible when an inner arm can break. A branch
+             * with no break contributes no exit state. A break on the only
+             * active arm can skip the first read and the draining backedge.
+             */
+            std::vector<agx3_slot_instr> ins{loop};
+            if (nested)
+               ins.push_back(arm);
+            ins.push_back(load);
+            const unsigned at_branch = ins.size();
+            ins.push_back(branch);
+            ins.push_back(read);
+            if (nested)
+               ins.push_back(close);
+            ins.push_back(backedge);
+            ins.push_back(exit);
+            ins.push_back(read);
+
+            std::vector<agx3_slot_result> result(ins.size());
+            const unsigned mask = 1u << (slots - 1);
+            ASSERT_TRUE(agx3_slot_assign(ins.data(), ins.size(), slots,
+                                       result.data()));
+            EXPECT_EQ(result[at_branch].pending_before, mask);
+            EXPECT_EQ(result[at_branch].wait_mask, 0u);
+            EXPECT_EQ(result[at_branch + 1].wait_mask, mask);
+            EXPECT_EQ(result.back().pending_before, can_break ? mask : 0u);
+            EXPECT_EQ(result.back().wait_mask, can_break ? mask : 0u);
+
+            /* The compare uses the SCS result itself. Its generation is
+             * consumed before the break snapshots the outgoing state.
+             */
+            ins[at_branch].src[0] = 32;
+            ASSERT_TRUE(agx3_slot_assign(ins.data(), ins.size(), slots,
+                                       result.data()));
+            EXPECT_EQ(result[at_branch].wait_mask, mask);
+            EXPECT_EQ(result.back().pending_before, 0u);
+
+            /* A forced staging reuse on the same scoreboard slot must
+             * wait even if its register destination doesn't alias the load.
+             */
+            ins[at_branch].src[0] = 40;
+            ins[at_branch + 1].nr_srcs = 0;
+            ins[at_branch + 1].transient_slots = mask;
+            ASSERT_TRUE(agx3_slot_assign(ins.data(), ins.size(), slots,
+                                       result.data()));
+            EXPECT_EQ(result[at_branch + 1].wait_mask, mask);
+         }
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge)
+{
+   for (bool unconditional : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->agx3_join_all_break_footers = true;
+      agx_push_exec(b, 1);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *after = agx_test_block(b->shader);
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(body));
+      const agx_index base = agx_register(8, AGX_SIZE_64);
+      const agx_index result = agx_register(12, AGX_SIZE_32);
+      agx_device_load_to(&lb, result, base, agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      const agx_index r0l = agx_register(0, AGX_SIZE_16);
+      agx_break_if_icmp(&lb, r0l,
+                        unconditional ? r0l : agx_register(2, AGX_SIZE_16),
+                        1, false, AGX_ICOND_UEQ, after);
+      agx_jmp_exec_any(&lb, body);
+      agx_pop_exec(&lb, 1);
+
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_device_store(&ab, result, base, agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(&ab);
+
+      ASSERT_FALSE(pack(b).empty());
+      EXPECT_EQ(agx3_native_stats.loop_cf_drains, unconditional ? 0u : 1u);
    }
 }

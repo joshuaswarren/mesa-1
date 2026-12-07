@@ -5493,6 +5493,39 @@ agx3_g18_msaa_tile_stride(const agx_instr *I)
           : I->format == AGX_FORMAT_F16 ? 8 : 0;
 }
 
+/* LSTCOL carries at most one scoreboard wait bit (common_ok() requires
+ * one_or_zero(wait_mask)). When a store's payload arrives from multiple async
+ * producers (such as a spilled vector reloaded across distinct scoreboard
+ * slots), retire the wait on the store's own payload register while keeping it
+ * live, leaving LSTCOL with wait_mask = 0. */
+static bool
+agx3_retire_tile_store_wait(struct util_dynarray *emission,
+                            enum agx_isa_encoding enc, agx_index value,
+                            uint16_t *tile_wait)
+{
+   if (util_bitcount(*tile_wait) <= 1)
+      return true;
+
+   bool ok;
+   if (enc == AGX_ISA_ENCODING_AGX3B) {
+      ok = agx3_retire_wait_on(emission, enc, value, *tile_wait);
+   } else if (enc == AGX_ISA_ENCODING_AGX3C && value.size == AGX_SIZE_32 &&
+              value.value < 192) {
+      uint8_t cbytes[AGX3_ALU_MAX_LENGTH], clen = 0;
+      ok = agx3_alu_band_identity_live_gpu1(value.value, *tile_wait, cbytes,
+                                            &clen) &&
+           agx3_append(emission, cbytes, clen);
+      agx3_native_stats.wait_carriers += ok;
+   } else if (enc == AGX_ISA_ENCODING_AGX3C) {
+      ok = agx3_retire_wait_on(emission, enc, value, *tile_wait);
+   } else {
+      ok = agx3_retire_slots_noop(emission, enc, *tile_wait);
+   }
+   if (ok)
+      *tile_wait = 0;
+   return ok;
+}
+
 static bool
 agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
                const agx_instr *I, uint8_t slot, uint16_t wait_mask,
@@ -5580,6 +5613,8 @@ agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
          return false;
       tile_wait = 0;
    }
+   if (!load && !agx3_retire_tile_store_wait(emission, enc, value, &tile_wait))
+      return false;
 
    /* A multisample clear can reuse its color tuple for later samples.
     * LSTCOL f13 must not terminate that tuple before its final use. */
@@ -8775,7 +8810,11 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
          continue;
 
       const unsigned halves = agx_index_size_16(operand);
-      for (unsigned h = operand.value; h < operand.value + halves; ++h) {
+      assert(halves <= 2);
+      uint8_t half_slot[2] = {0, 0};
+      int match_idx = -1;
+      for (unsigned k = 0; k < halves; ++k) {
+         const unsigned h = operand.value + k;
          for (unsigned j = consumer; j-- > 0;) {
             bool writes = false;
             for (unsigned d = 0; d < sl[j].nr_dsts; ++d)
@@ -8783,12 +8822,26 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
             if (!writes)
                continue;
 
-            if (res[j].slot == slot) {
-               *out = operand;
-               return true;
-            }
+            half_slot[k] = res[j].slot;
+            if (res[j].slot == slot && match_idx < 0)
+               match_idx = (int)k;
             break;
          }
+      }
+
+      if (match_idx >= 0) {
+         bool all_same_slot = true;
+         for (unsigned k = 0; k < halves; ++k)
+            all_same_slot &= half_slot[k] == slot;
+
+         /* Keep the identity carrier strictly within halves produced by
+          * `slot`: a 32-bit operand whose halves come from distinct async
+          * producers must not touch the sibling half while its producer is
+          * still pending on another scoreboard slot. */
+         *out = all_same_slot
+                   ? operand
+                   : agx_register(operand.value + match_idx, AGX_SIZE_16);
+         return true;
       }
    }
 
@@ -8867,6 +8920,23 @@ static bool
 agx3_is_loop_guard_push(const agx_instr *I)
 {
    return agx3_is_loop_push(I, 0);
+}
+
+/* Match the unconditional break emitted by agx_lower_pseudo(). A shallow
+ * break clears the current loop's exec mask for every remaining lane.
+ */
+static bool
+agx3_is_loop_all_break(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_BREAK_IF_ICMP && I->nest == 1 &&
+          I->nr_srcs == 2 && I->icond == AGX_ICOND_UEQ && !I->invert_cond &&
+          agx3_src_is_register(I->src[0]) &&
+          agx3_src_is_register(I->src[1]) &&
+          I->src[0].value == 0 && I->src[1].value == 0 &&
+          I->src[0].size == AGX_SIZE_16 && I->src[1].size == AGX_SIZE_16 &&
+          !I->src[0].memory && !I->src[1].memory &&
+          !I->src[0].abs && !I->src[1].abs &&
+          !I->src[0].neg && !I->src[1].neg;
 }
 
 /* Whether the first instruction of `block` ends an arm: an else or a
@@ -9041,48 +9111,6 @@ agx3_break_keeps_state(const struct agx3_slot_instr *sl,
 {
    return agx3_retired_before_drains(sl, res, count, brk + 1,
                                      sl[brk].cf_break, live_at_break, true);
-}
-
-/* The scoreboard generations outstanding before each instruction, as
- * assignment left them (agx3_slot_retire_at_cf() follows the same rules). */
-static void
-agx3_slot_live_before(const struct agx3_slot_instr *sl,
-                      const struct agx3_slot_result *res, unsigned count,
-                      uint16_t entry_wait, uint16_t *live_before)
-{
-   struct level {
-      bool arm, has_else, loop;
-      uint16_t at_if, then_end, breaks;
-   } levels[64];
-   uint16_t live = entry_wait;
-   unsigned depth = 0;
-   for (unsigned i = 0; i < count; ++i) {
-      live_before[i] = live;
-      live &= (uint16_t)~res[i].wait_mask;
-      if (res[i].slot)
-         live |= (uint16_t)(1u << (res[i].slot - 1));
-      if (sl[i].cf != AGX3_SLOT_CF_NONE)
-         live = 0;
-      if (sl[i].cf_break && sl[i].cf_break <= depth)
-         levels[depth - sl[i].cf_break].breaks |= live;
-      if (sl[i].cf_else && depth && levels[depth - 1].arm) {
-         levels[depth - 1].then_end = live;
-         levels[depth - 1].has_else = true;
-         live |= levels[depth - 1].at_if;
-      }
-      for (unsigned p = 0; p < sl[i].cf_pop && depth; ++p) {
-         const struct level *L = &levels[--depth];
-         if (L->arm)
-            live |= L->has_else ? L->then_end : L->at_if;
-         if (L->loop)
-            live |= L->breaks;
-      }
-      for (unsigned p = 0; p < sl[i].cf_push && depth < ARRAY_SIZE(levels);
-           ++p)
-         levels[depth++] = (struct level){
-            .arm = sl[i].cf_arm, .loop = sl[i].cf_loop, .at_if = live,
-         };
-   }
 }
 
 struct agx3_emit_level {
@@ -10848,6 +10876,8 @@ agx3_emit_g18_mixed_tile(struct util_dynarray *emission,
          return false;
       tile_wait = 0;
    }
+   if (!load && !agx3_retire_tile_store_wait(emission, enc, value, &tile_wait))
+      return false;
 
    uint8_t bytes[AGX3_TILE_MAX_LENGTH];
    uint8_t length = 0;
@@ -14814,6 +14844,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (I->nest == 1 && i + 1 < count &&
                 ordered[i + 1]->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER)
                sl[i + 1].cf = AGX3_SLOT_CF_NONE;
+            /* The footer jump cannot take its backedge when this exact
+             * unconditional break precedes it in the same block. There is
+             * no next iteration that could reissue the pending generations.
+             * Keep the break's state for the loop pop and the actual users.
+             */
+            if (ctx->agx3_join_all_break_footers && i + 2 < count && pop_of[break_of[i]] == i + 2 &&
+                ordered[i + 1]->op == AGX_OPCODE_JMP_EXEC_ANY &&
+                I->link.next == &ordered[i + 1]->link &&
+                ordered[i + 1]->link.next == &ordered[i + 2]->link &&
+                agx3_is_loop_all_break(I))
+               sl[i + 1].cf = AGX3_SLOT_CF_NONE;
          }
          /* A joined if's arms end without a drain. */
          if (balanced && !ctx->agx3_arm_join_off && sl[i].cf_arm &&
@@ -14875,13 +14916,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
     * break takes out before that reaches the loop's pop through the break's
     * join. The pop then has no entry state to resume. Drain those and assign
     * again; each pass only adds drains or drops a resume, so this ends. */
-   uint16_t *live_before = rzalloc_array(ctx, uint16_t, count ? count : 1);
-   if (!live_before)
-      AGX3_PACK_FAIL();
    ctx->agx3_refused_breaks = 0;
    for (bool upgraded = true; upgraded;) {
       upgraded = false;
-      agx3_slot_live_before(sl, res, count, entry_wait, live_before);
       /* Breaks first: whether a loop entry keeps its state depends on
        * whether the breaks in its body drain. */
       const bool cf_g18g = agx_is_g18g(&ctx->key->dev);
@@ -14893,7 +14930,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
                                      cf_g18g);
          const uint16_t live_after_break =
-            live_before[i] & (uint16_t)~res[i].wait_mask;
+            res[i].pending_before & (uint16_t)~res[i].wait_mask;
          if (sl[i].cf == AGX3_SLOT_CF_NONE && sl[i].cf_break &&
              break_can_wait && live_after_break &&
              !agx3_break_keeps_state(sl, res, count, i, live_after_break)) {
@@ -14915,7 +14952,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (wait_needs_drain ||
              (loop_entry && (ctx->agx3_loop_entry_drain_all ||
                              !agx3_loop_entry_keeps_state(
-                                sl, res, count, i, live_before[i])))) {
+                                sl, res, count, i, res[i].pending_before)))) {
             /* A forward if that drains still joins its arms: it saves the
              * state its drain leaves. */
             sl[i].cf = AGX3_SLOT_CF_DRAIN;
@@ -14932,17 +14969,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          AGX3_PACK_FAIL();
    }
 
-   /* Emission drains every live scoreboard generation before a draining
-    * control-flow boundary, and assignment starts after it from an empty
-    * scoreboard. Drop any wait still naming a retired generation: a
-    * post-branch ISEL must not carry a stale slot together with two real
-    * producers, escaping the native slots-1-and-2 pair. */
-   /* cf_drains[i], for shader statistics: the drain before ordered[i]
-    * retires something it does not read. */
+   /* Count drains that retire more than the branch condition requires. */
    bool *cf_drains = rzalloc_array(ctx, bool, count ? count : 1);
    if (!cf_drains)
       AGX3_PACK_FAIL();
-   agx3_slot_retire_at_cf(sl, count, entry_wait, res, cf_drains);
+   agx3_slot_cf_drains(sl, count, res, cf_drains);
 
    uint8_t active_coord_slot = 0;
    unsigned staged_components = 0;
@@ -19065,6 +19096,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (s)
                   d.negate[s - 1] = I->src[s].neg;
             }
+            /* The 10-byte G17P isel forms (ep 22 / ep 27) carry at most one
+             * scoreboard wait bit. Retire any extra wait slots through operand
+             * identities before encoding. */
+            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index, I,
+                                         &d.wait_mask))
+               AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ISEL_MAX_LENGTH], len = 0;
             if (!agx3_bittest_encode(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
@@ -25288,9 +25325,10 @@ agx3_pack_restore(agx_context *ctx, const struct agx3_pack_restore *r)
  * (its size, its wait carriers and those inside loops) and what it kept in
  * flight. */
 struct agx3_cf_attempt {
-   bool join, keep_loop_entries;
+   bool join, keep_loop_entries, join_all_break_footers;
    enum agx3_break_joins breaks;
    unsigned size, carriers, loop_carriers;
+   unsigned loop_drains, drains;
    unsigned joined_arms, joined_breaks, refused_breaks, kept_loop_entries;
 };
 
@@ -25305,11 +25343,18 @@ agx3_pack_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_arm_join_off = !a->join;
    ctx->agx3_break_joins = a->breaks;
    ctx->agx3_loop_entry_drain_all = !a->keep_loop_entries;
+   ctx->agx3_join_all_break_footers = a->join_all_break_footers;
    if (!agx3_pack_binary(ctx, emission))
       return false;
    a->size = emission->size - start;
    a->carriers = agx3_native_stats.wait_carriers;
    a->loop_carriers = ctx->agx3_loop_carriers;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
+       ctx->out && ctx->out->uses_ray_traversal) {
+      a->loop_drains = agx3_native_stats.loop_cf_drains;
+      a->drains = agx3_native_stats.cf_drains;
+   }
    a->joined_arms = ctx->agx3_joined_arm_drains;
    a->joined_breaks = ctx->agx3_joined_breaks;
    a->refused_breaks = ctx->agx3_refused_breaks;
@@ -25317,16 +25362,23 @@ agx3_pack_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
    return true;
 }
 
-/* Fewer carriers inside loops, which run every iteration, then fewer
- * carriers (control-flow drains among them), and then less code. */
+/* Ray-traversal compute shaders measure loop drains as well as carriers.
+ * Prefer fewer loop drains because a wait attached to a branch can stall a
+ * loop without a separate carrier. For other shaders the drain fields stay
+ * zero.
+ */
 static bool
 agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
                        const struct agx3_cf_attempt *b)
 {
+   if (a->loop_drains != b->loop_drains)
+      return a->loop_drains < b->loop_drains;
    if (a->loop_carriers != b->loop_carriers)
       return a->loop_carriers < b->loop_carriers;
    if (a->carriers != b->carriers)
       return a->carriers < b->carriers;
+   if (a->drains != b->drains)
+      return a->drains < b->drains;
    return a->size < b->size;
 }
 
@@ -25339,6 +25391,9 @@ agx3_try_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
                     bool wins_ties)
 {
    if (!agx3_pack_cf_attempt(ctx, emission, start, r, &a) ||
+       (a.join_all_break_footers &&
+        (a.loop_carriers > best->loop_carriers || a.carriers > best->carriers ||
+         a.drains > best->drains)) ||
        !(agx3_cf_attempt_better(&a, best) ||
          (wins_ties && !agx3_cf_attempt_better(best, &a))))
       return false;
@@ -25405,6 +25460,18 @@ agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
          packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
                                            true);
       }
+      if (best.loop_drains && best.join) {
+         a = (struct agx3_cf_attempt){
+            .join = true, .keep_loop_entries = true, .join_all_break_footers = true,
+         };
+         packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
+                                           false);
+         if (ctx->agx3_refused_breaks) {
+            a.breaks = AGX3_BREAKS_JOIN_ALL;
+            packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
+                                              false);
+         }
+      }
       if (packed_best ||
           agx3_pack_cf_attempt(ctx, emission, start, &r, &best))
          return true;
@@ -25416,6 +25483,7 @@ agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
     * two-slot rule). Draining at every boundary is the established form. */
    agx3_pack_restore(ctx, &r);
    ctx->agx3_cf_drain_all = true;
+   ctx->agx3_join_all_break_footers = false;
    if (agx3_pack_binary(ctx, emission))
       return true;
 

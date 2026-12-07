@@ -237,7 +237,8 @@ libagx3_compose = static_library(
 libasahi_compiler = static_library(
   'asahi_compiler',
   [libasahi_agx_files, agx_opcodes_c, agx_nir_algebraic_c],
-  dependencies: [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h, idep_mesautil, idep_libagx],
+  dependencies: [idep_nir, idep_agx_pack, idep_agx_opcodes_h, idep_agx_builder_h,
+                 idep_mesautil, idep_libagx],
   link_with : [libagx3_compose, libagx2_disasm, libagx3b_disasm, libagx3c_disasm,
                libagx3d_disasm],
   c_args : [no_override_init_args, '-Wno-c2x-extensions',
@@ -389,6 +390,43 @@ if with_tests
       ),
       link_with : [libagx3_compose],
       c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_tile_core',
+    executable(
+      'agx3_tile_core_test',
+      files(
+        'agx3_tile_core.c',
+        'agx3_sr_core.c',
+        'agx3_binder.c',
+        'test/test-agx3-tile-core.c',
+      ),
+      link_with : [libagx3_compose],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-UNDEBUG',
+                '-DAGX3_HAVE_AGX3D_TABLE'],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_atomic_core',
+    executable(
+      'agx3_atomic_core_test',
+      files(
+        'agx3_atomic_core.c',
+        'agx3_binder.c',
+        'test/test-agx3-atomic-core.c',
+      ),
+      link_with : [libagx3_compose],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-UNDEBUG',
+                '-DAGX3_HAVE_AGX3D_TABLE'],
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
     ),
@@ -895,6 +933,7 @@ if with_tests
          'test/test-agx3-fsel-uniform.cpp',
          'test/test-agx3-uniform-comparands.cpp',
          'test/test-agx3-cube-scratch.cpp',
+         'test/test-internal-scratch.cpp',
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
          'test/test-denorm-preserve-fma.cpp',
@@ -921,6 +960,7 @@ if with_tests
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
          'test/test-m5-copy-schedule.cpp',
+         'test/test-m5-frag-sample-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
          'test/test-nonneg-idiv.cpp',
@@ -1236,6 +1276,19 @@ if with_tests
     executable(
       'agx_unswitch_affine_bounds_test',
       files('test/test-agx-unswitch-affine-bounds.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_select_load',
+    executable(
+      'agx_nir_opt_select_load_test',
+      files('test/test-opt-select-load.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],

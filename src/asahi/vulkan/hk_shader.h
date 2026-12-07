@@ -603,6 +603,10 @@ struct hk_api_shader {
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
 
+   /* Monotonic flag set whenever any published variant of this API shader
+    * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
+   bool any_variant_combined_sampler;
+
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
    struct hk_fs_sample_source *sample_source;
@@ -1291,12 +1295,13 @@ hk_ubo_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
              : nir_address_format_64bit_bounded_global;
 }
 
-/* Gen10 descriptor sets carry the 5-component SSBO address format with the
- * sparse residency map slot (matching hk_nir_lower_descriptors()). */
+/* G17P and Gen10 descriptor sets carry the 5-component SSBO address format
+ * with the sparse residency map slot (matching hk_nir_lower_descriptors_ex()). */
 static inline bool
 hk_ssbo_addr_has_map(enum agx_chip chip)
 {
-   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+   return agx_chip_g17p_or_m5(chip) ||
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 static inline nir_address_format
@@ -1347,6 +1352,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool sparse_buffer_residency,
                             bool sparse_soft_unmapped,
                             bool defer_sparse_ssbo,
+                            bool ssbo_addr_has_map,
                             uint64_t sparse_ro_offset, bool scaled_sampling,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
@@ -1406,6 +1412,8 @@ bool hk_tes_ray_queries_in_compute(const struct hk_device *dev);
 /* Lower a G17P task shader, after hk_lower_nir(), to the compute kernel of
  * the software task stage. */
 void hk_g17p_lower_task_kernel(nir_shader *nir);
+nir_shader *hk_build_predicated_mesh_object(enum agx_chip chip);
+nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
 
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
@@ -1414,12 +1422,30 @@ bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
  * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
+/* Pre-explicit-IO SSBO/UBO load/store vectorization. Preserves SSBO element
+ * bit size when robustness is active so explicit IO keeps exact bounds-check
+ * granularity, and guards sparse SSBO stores against crossing page boundaries. */
+bool hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
+                                nir_variable_mode robust_modes,
+                                bool defer_sparse_store_guard,
+                                bool preserve_ssbo_bit_size);
+
+/* Lower bounded SSBO stores directly to vector store_global before
+ * nir_lower_explicit_io scalarizes them into per-component branches. */
+bool hk_nir_lower_bounded_ssbo_vector_stores(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   nir_address_format addr_format);
+
 /* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
  * the command stream orders image writes between dispatches and passes. */
 bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
+
+/* Canonicalize usub_sat(bound, 3) limits and rewrite sibling main-program
+ * bounds checks to reuse them so the raw descriptor size can die. */
+bool hk_nir_share_bound_limits(nir_shader *nir);
 
 /* Merge adjacent buffer loads on G16G without soft faults. */
 bool hk_nir_g16_merge_bounded_loads(
