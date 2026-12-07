@@ -24,6 +24,7 @@
 #include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "util/u_atomic.h"
+#include "vk_cmd_enqueue_entrypoints.h"
 
 /* Wrapped libdrm syncobj entrypoints for unit-testing hk_cmd_pending pooling. */
 static uint32_t next_fake_syncobj = 100;
@@ -139,6 +140,7 @@ init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
    memset(pool, 0, sizeof(*pool));
    pool->vk.base.device = &dev->vk;
    pool->vk.alloc = test_allocator;
+   list_inithead(&pool->dirty_cmds);
    for (unsigned t = 0; t < HK_CMD_BO_TYPE_COUNT; ++t) {
       list_inithead(&pool->free_bos[t]);
       for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
@@ -440,6 +442,7 @@ test_cmd_buffer_pristine_and_release_bos(void)
    push->dirty_size = 256;
    memset(push->data, 0xab, 256);
    cmd->g17p_pristine = false;
+   cmd->used_gfx = true;
    vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    cmd->state.gfx.descriptors.push[0] = push;
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
@@ -507,12 +510,17 @@ test_reset_command_pool_and_pristine_skip(void)
    assert(pristine->g17p_pristine);
 
    /* 2. Seed recorded primary buffer with 12 control streams + push set +
-    * dirty state, and mark secondary buffer as RECORDING. */
+    * dirty state, and begin secondary buffer so both sit on pool.dirty_cmds. */
    uint8_t root_buf[4096];
    struct agx_ptr root = { .gpu = 0x200000, .cpu = root_buf };
    uint32_t dummy = 0x12345678;
 
-   recorded->g17p_pristine = false;
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(recorded),
+                                &begin_info) == VK_SUCCESS);
+   recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    recorded->geom_index_count = 42;
    recorded->render_pack.head_epoch = 0x5678;
@@ -528,9 +536,22 @@ test_reset_command_pool_and_pristine_skip(void)
    assert(push != NULL);
    recorded->state.gfx.descriptors.push[0] = push;
 
-   secondary->g17p_pristine = false;
-   secondary->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
-   secondary->render_pack.head_epoch = 0x9abc;
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT sec_cond = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_TRUE,
+   };
+   VkCommandBufferInheritanceInfo sec_inh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &sec_cond,
+   };
+   VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &sec_inh_info,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(secondary),
+                                &sec_begin) == VK_SUCCESS);
+   assert(list_length(&pool.dirty_cmds) == 2);
 
    /* 3. hk_ResetCommandPool(dev, pool, 0): skips pristine, resets recorded &
     * secondary, recycles all 12 control streams and push set into pool. */
@@ -550,7 +571,8 @@ test_reset_command_pool_and_pristine_skip(void)
 
    assert(secondary->g17p_pristine);
    assert(secondary->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
-   assert(secondary->render_pack.head_epoch == 0);
+   assert(secondary->usage_flags == 0);
+   assert(!secondary->state.conditional.inherited);
    assert(!list_is_empty(
       &pool.vk.free_command_buffers[VK_COMMAND_BUFFER_LEVEL_PRIMARY]));
 
@@ -567,7 +589,9 @@ test_reset_command_pool_and_pristine_skip(void)
    /* 5. Re-record recorded buffer with 4 recycled streams, then reset with
     * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT: resets buffers AND releases
     * all cached CS, push sets, and recycled free command buffers. */
-   recorded->g17p_pristine = false;
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(recorded),
+                                &begin_info) == VK_SUCCESS);
+   recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    for (unsigned i = 0; i < 4; ++i) {
       struct hk_cs *cs = hk_cs_create_at(recorded, false, root);
@@ -930,6 +954,7 @@ test_partial_reset_and_cs_create_poisoning(void)
     * pending_msaa_resolve body, and unused state.cs while clearing guards. */
    cmd->g17p_pristine = false;
    vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   cmd->used_gfx = true;
    cmd->state.gfx.root_fragment_snapshot_cpu =
       (const struct hk_root_descriptor_table *)(uintptr_t)0x1234;
    cmd->state.gfx.fs_root_fragment_snapshot_cpu =
@@ -967,6 +992,7 @@ test_partial_reset_and_cs_create_poisoning(void)
    cmd->used_cs = false;
 
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(!cmd->used_gfx);
    assert(cmd->state.gfx.root_fragment_snapshot_cpu == NULL);
    assert(cmd->state.gfx.fs_root_fragment_snapshot_cpu == NULL);
    assert(cmd->state.gfx.root_fragment_snapshot.bytes[0] == 0x55);
@@ -1075,13 +1101,109 @@ test_partial_reset_and_cs_create_poisoning(void)
    vk_dynamic_graphics_state_clear(dst);
    assert(dst->generation == 0 && BITSET_IS_EMPTY(dst->set));
 
-   /* When used_cs is true, reset clears all of state.cs and clears used_cs. */
+   /* When used_cs is true, reset clears state.cs and clears used_cs, while
+    * leaving state.gfx completely untouched when !used_gfx. */
    cmd->g17p_pristine = false;
    vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    cmd->used_cs = true;
+   cmd->used_gfx = false;
+   cmd->state.gfx.descriptors.generation = 99; /* untouched when !used_gfx */
+   cmd->state.gfx.dirty = HK_DIRTY_VB;         /* untouched when !used_gfx */
+   cmd->state.cs.shader = (struct hk_api_shader *)(uintptr_t)0x200;
+   cmd->state.cs.descriptors.root.cs.group_count_addr = 0xdeadbeefull;
+   cmd->state.cs.descriptors.dynamic_buffer_end = 2;
+   cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr = 0x1000;
+   cmd->state.cs.descriptors.root.dynamic_buffers[1].base_addr = 0x2000;
+   cmd->state.cs.descriptors.root.dynamic_buffers[2].base_addr = 0x3000; /* sentinel beyond end */
+   cmd->state.cs.descriptors.root.push[0] = 0xab; /* sentinel when push_written_dwords == 0 */
+   cmd->state.cs.descriptors.push_written_dwords = 0;
+   /* Sentinel in unused root.draw union tail past root.cs. */
+   const size_t cs_end_off =
+      offsetof(struct hk_root_descriptor_table, cs) +
+      sizeof(cmd->state.cs.descriptors.root.cs);
+   const size_t push_off = offsetof(struct hk_root_descriptor_table, push);
+   assert(cs_end_off < push_off);
+   ((uint8_t *)&cmd->state.cs.descriptors.root)[cs_end_off] = 0xcd;
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
    assert(!cmd->used_cs);
+   assert(!cmd->used_gfx);
+   assert(cmd->state.cs.shader == NULL);
    assert(cmd->state.cs.descriptors.generation == 0);
+   assert(cmd->state.cs.descriptors.root.cs.group_count_addr == 0);
+   assert(cmd->state.cs.descriptors.dynamic_buffer_end == 0);
+   assert(cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr == 0);
+   assert(cmd->state.cs.descriptors.root.dynamic_buffers[1].base_addr == 0);
+   assert(cmd->state.cs.descriptors.root.dynamic_buffers[2].base_addr == 0x3000);
+   assert(cmd->state.cs.descriptors.root.push[0] == 0xab);
+   assert(((uint8_t *)&cmd->state.cs.descriptors.root)[cs_end_off] == 0xcd);
+   assert(cmd->state.gfx.descriptors.generation == 99);
+   assert(cmd->state.gfx.dirty == HK_DIRTY_VB);
+   /* Clean up sentinels before subsequent subtests. */
+   memset(&cmd->state.cs.descriptors, 0, sizeof(cmd->state.cs.descriptors));
+   memset(&cmd->state.gfx.descriptors, 0, sizeof(cmd->state.gfx.descriptors));
+   cmd->state.gfx.dirty = 0;
+
+   /* hk_cmd_mark_gfx_used() marks graphics state dirty on first touch only. */
+   cmd->used_gfx = false;
+   vk_dynamic_graphics_state_clear_dirty(dst);
+   hk_cmd_mark_gfx_used(cmd);
+   assert(cmd->used_gfx);
+   assert(cmd->state.gfx.dirty == ~0u);
+   assert(cmd->state.gfx.shaders_dirty == ~0u);
+   assert(cmd->state.gfx.linked_dirty == ~0u);
+   assert(hk_root_dirty(&cmd->state.gfx.descriptors));
+   assert(!BITSET_IS_EMPTY(dst->dirty));
+   /* Repeat call is a no-op and preserves cleared dirty masks. */
+   cmd->state.gfx.dirty = 0;
+   vk_dynamic_graphics_state_clear_dirty(dst);
+   hk_cmd_mark_gfx_used(cmd);
+   assert(cmd->state.gfx.dirty == 0);
+   assert(BITSET_IS_EMPTY(dst->dirty));
+
+   /* hk_descriptor_state_reset() byte-identical equivalence to full memset
+    * across compute-only and graphics, with/without push and dynamic buffers. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      const bool compute_only = mode == 0;
+      for (unsigned has_push = 0; has_push < 2; ++has_push) {
+         for (unsigned dyn_end = 0; dyn_end <= 3; dyn_end += 3) {
+            struct hk_descriptor_state d = { 0 };
+            struct hk_descriptor_state zero = { 0 };
+            d.root_change.dirty_mask = 0xff;
+            d.generation = 7;
+            d.non_push_generation = 5;
+            d.non_dynbuf_generation = 3;
+            d.root.root_desc_addr = 0x10000;
+            d.root.sets[0] = 0x20000;
+            if (compute_only) {
+               d.root.cs.constant_data_addr = 0x30000;
+               d.root.cs.trace_rays_addr = 0x40000;
+            } else {
+               d.root.draw.view_index = 2;
+               d.root.draw.attrib_base[AGX_MAX_VBUFS - 1] = 0x50000;
+            }
+            if (has_push) {
+               memset(d.root.push, 0x7e, sizeof(d.root.push));
+               d.push_written_dwords = 1;
+            }
+            for (unsigned i = 0; i < dyn_end; ++i) {
+               d.root.dynamic_buffers[i].base_addr = 0x60000 + i * 0x100;
+               d.root.dynamic_buffers[i].size = 256;
+            }
+            d.dynamic_buffer_end = dyn_end;
+            d.root.set_dynamic_buffer_start[0] = dyn_end;
+            d.root.printf_buffer_address = 0x70000;
+            d.uploaded_root_generation = 7;
+            d.sets_dirty = 1;
+            hk_descriptor_state_reset(&d, compute_only);
+            assert(memcmp(&d, &zero, sizeof(d)) == 0);
+         }
+      }
+   }
+   /* Reset back to pristine before test 5. */
+   cmd->g17p_pristine = false;
+   vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(!cmd->used_gfx);
 
    /* 5. hk_cs_create_at() on recycled poisoned hk_cs zeroes only [0..tib) for
     * CDM and [0..m5_ppp_emitted) for VDM, preserving warm dynarrays. */
@@ -1146,6 +1268,289 @@ test_partial_reset_and_cs_create_poisoning(void)
    finish_mock_device(&dev);
 }
 
+static unsigned secondary_replay_calls;
+static bool secondary_replay_cond_active[4];
+static uint64_t secondary_replay_cond_addr[4];
+static float secondary_replay_line_width[4];
+
+static VKAPI_ATTR void VKAPI_CALL
+mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   assert(secondary_replay_calls < ARRAY_SIZE(secondary_replay_cond_active));
+   secondary_replay_cond_active[secondary_replay_calls] =
+      cmd->state.conditional.active;
+   secondary_replay_cond_addr[secondary_replay_calls] =
+      cmd->state.conditional.address;
+   secondary_replay_line_width[secondary_replay_calls] = lineWidth;
+   secondary_replay_calls++;
+}
+
+static void
+test_secondary_cmd_buffer_lifecycle(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
+   dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_primary = NULL;
+   struct vk_command_buffer *vk_sec_inh = NULL;
+   struct vk_command_buffer *vk_sec_noinh = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_primary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec_inh) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec_noinh) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *primary =
+      container_of(vk_primary, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec_inh =
+      container_of(vk_sec_inh, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec_noinh =
+      container_of(vk_sec_noinh, struct hk_cmd_buffer, vk);
+
+   /* Secondary with RENDER_PASS_CONTINUE_BIT + dynamic rendering inheritance +
+    * conditional rendering inheritance must NOT materialize gfx/BO/stream state. */
+   VkFormat color_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_TRUE,
+   };
+   VkCommandBufferInheritanceRenderingInfo render_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .pNext = &cond_inh,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+      .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   VkCommandBufferInheritanceInfo inh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &render_inh,
+   };
+   VkCommandBufferBeginInfo begin_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+               VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &inh_info,
+   };
+
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec_inh),
+                                &begin_inh) == VK_SUCCESS);
+   assert(!sec_inh->g17p_pristine);
+   assert(sec_inh->usage_flags == begin_inh.flags);
+   assert(sec_inh->state.conditional.inherited);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+   assert(list_is_empty(&sec_inh->uploader.usc.bos));
+   assert(list_is_empty(&sec_inh->uploader.root.bos));
+   assert(list_is_empty(&sec_inh->vdm_allocations));
+   assert(sec_inh->current_cs.gfx == NULL);
+
+   vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec_inh), 2.5f);
+   assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(sec_inh)) == VK_SUCCESS);
+   assert(sec_inh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+   assert(sec_inh->state.conditional.inherited);
+
+   /* Second secondary without conditional inheritance. */
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_noinh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_FALSE,
+   };
+   VkCommandBufferInheritanceRenderingInfo render_noinh = render_inh;
+   render_noinh.pNext = &cond_noinh;
+   VkCommandBufferInheritanceInfo noinh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &render_noinh,
+   };
+   VkCommandBufferBeginInfo begin_noinh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &noinh_info,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec_noinh),
+                                &begin_noinh) == VK_SUCCESS);
+   assert(!sec_noinh->state.conditional.inherited);
+   assert(!sec_noinh->used_gfx);
+   vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec_noinh), 4.0f);
+   assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(sec_noinh)) == VK_SUCCESS);
+
+   /* Execute both into primary with active conditional rendering. */
+   VkCommandBufferBeginInfo primary_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(primary),
+                                &primary_begin) == VK_SUCCESS);
+   primary->state.conditional.active = true;
+   primary->state.conditional.address = 0xdeadbeef00ULL;
+   primary->state.conditional.inverted = false;
+
+   secondary_replay_calls = 0;
+   VkCommandBuffer secs[2] = {
+      hk_cmd_buffer_to_handle(sec_inh),
+      hk_cmd_buffer_to_handle(sec_noinh),
+   };
+   hk_CmdExecuteCommands(hk_cmd_buffer_to_handle(primary), 2, secs);
+   assert(secondary_replay_calls == 2);
+   assert(secondary_replay_cond_active[0]);
+   assert(secondary_replay_cond_addr[0] == 0xdeadbeef00ULL);
+   assert(secondary_replay_line_width[0] == 2.5f);
+   assert(!secondary_replay_cond_active[1]);
+   assert(secondary_replay_line_width[1] == 4.0f);
+   assert(primary->state.conditional.active);
+   assert(primary->state.conditional.address == 0xdeadbeef00ULL);
+
+   /* Reset secondary via ops.reset and verify pristine + cleared state. */
+   hk_cmd_buffer_ops.reset(&sec_inh->vk, 0);
+   assert(sec_inh->g17p_pristine);
+   assert(sec_inh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(sec_inh->usage_flags == 0);
+   assert(!sec_inh->state.conditional.inherited);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(sec_noinh->g17p_pristine);
+   assert(sec_noinh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(sec_noinh->usage_flags == 0);
+
+   hk_cmd_buffer_ops.destroy(vk_sec_noinh);
+   hk_cmd_buffer_ops.destroy(vk_sec_inh);
+   hk_cmd_buffer_ops.destroy(vk_primary);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
+static void
+test_dirty_cmds_pool_reset_and_destroy(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_pristine[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                      &vk_pristine[i]) == VK_SUCCESS);
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      p->render_pack.head_epoch = 0x7000 + i;
+      assert(!list_is_linked(&p->dirty_link));
+   }
+
+   struct vk_command_buffer *vk_dirty_keep = NULL;
+   struct vk_command_buffer *vk_dirty_destroy = NULL;
+   struct vk_command_buffer *vk_sec = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_dirty_keep) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_dirty_destroy) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *dirty_keep =
+      container_of(vk_dirty_keep, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *dirty_destroy =
+      container_of(vk_dirty_destroy, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec = container_of(vk_sec, struct hk_cmd_buffer, vk);
+
+   linear_ctx *orig_sec_ctx = sec->vk.cmd_queue.ctx;
+   assert(orig_sec_ctx != NULL);
+
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(dirty_keep),
+                                &begin_info) == VK_SUCCESS);
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(dirty_destroy),
+                                &begin_info) == VK_SUCCESS);
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec),
+                                &begin_info) == VK_SUCCESS);
+   assert(list_length(&pool.dirty_cmds) == 3);
+
+   /* Populate launch and combined sampler valid bitmasks on dirty_keep. */
+   dirty_keep->used_gfx = true;
+   dirty_keep->g17p_gfx_caches_used = true;
+   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
+   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
+   hk_g17p_combined_sampler_set_valid(&dirty_keep->state.gfx, 17, true);
+   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
+   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
+   assert(hk_g17p_combined_sampler_valid(&dirty_keep->state.gfx, 17));
+
+   /* Enqueue enough commands to overflow secondary's 64 KiB linear buffer. */
+   for (unsigned i = 0; i < 2000; ++i)
+      vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec), (float)i);
+
+   /* Destroying a dirty CB unlinks it from pool.dirty_cmds cleanly. */
+   hk_cmd_buffer_ops.destroy(vk_dirty_destroy);
+   assert(list_length(&pool.dirty_cmds) == 2);
+
+   /* hk_ResetCommandPool(..., 0) resets only dirty CBs, preserves pristine
+    * sentinels, clears bitmasks, and reuses secondary linear_ctx in place. */
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(list_is_empty(&pool.dirty_cmds));
+   assert(!list_is_linked(&dirty_keep->dirty_link));
+   assert(!list_is_linked(&sec->dirty_link));
+   assert(dirty_keep->g17p_pristine);
+   assert(dirty_keep->state.gfx.g17p_launch_valid_mask[0] == 0);
+   assert(dirty_keep->state.gfx.g17p_launch_valid_mask[1] == 0);
+   assert(dirty_keep->state.gfx.g17p_combined_sampler_valid_mask == 0);
+   assert(sec->g17p_pristine);
+   assert(sec->vk.cmd_queue.ctx == orig_sec_ctx);
+   assert(list_is_empty(&sec->vk.cmd_queue.cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      assert(p->render_pack.head_epoch == 0x7000 + i);
+   }
+
+   /* RELEASE_RESOURCES_BIT still resets pristine CBs as well. */
+   assert(hk_ResetCommandPool(
+             hk_device_to_handle(&dev), hk_cmd_pool_to_handle(&pool),
+             VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+   assert(list_is_empty(&pool.dirty_cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      assert(p->render_pack.head_epoch == 0);
+      assert(p->g17p_pristine);
+   }
+
+   hk_cmd_buffer_ops.destroy(vk_sec);
+   hk_cmd_buffer_ops.destroy(vk_dirty_keep);
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i)
+      hk_cmd_buffer_ops.destroy(vk_pristine[i]);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
@@ -1154,6 +1559,8 @@ main(void)
    test_cmd_buffer_pristine_and_release_bos();
    test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
+   test_secondary_cmd_buffer_lifecycle();
+   test_dirty_cmds_pool_reset_and_destroy();
    test_cmd_pending_pooling();
    test_compression_admission();
    printf("hk_cmdpool_submit_comp: all tests passed (sizeof(struct hk_cs)=%zu)\n",

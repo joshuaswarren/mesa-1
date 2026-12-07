@@ -116,15 +116,31 @@ struct hk_addr_range {
    (DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS | DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
 
 /* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
- * (native mesh, software task). On G16G this requires the kernel to advertise
- * DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT so tiler-heap protection is guaranteed
- * wherever mesh shaders are exposed. */
+ * (native mesh, software task). On G15/G16G this requires the kernel to
+ * advertise DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT so tiler-heap and cross-client
+ * exclusion guarantees hold wherever mesh shaders are exposed. */
 static inline bool
 hk_gen1_mesh_exposed(const struct agx_device *dev)
 {
    return dev->chip == AGX_CHIP_G17P ||
-          (dev->chip == AGX_CHIP_G16G &&
+          (agx_chip_native_agx3(dev->chip) &&
            (dev->params.features & DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT));
+}
+
+/* Task/mesh stages reported in requiredSubgroupSizeStages: the hardware
+ * subgroup size is always 32 on both GEN1 mesh chips (G15, G16G, G17P) and
+ * M5, so every exposed task or mesh stage satisfies a required subgroup size
+ * of 32. Task and mesh are gated independently because M5 can expose
+ * meshShader without taskShader when TASK_MESH_STORAGE is absent. */
+static inline VkShaderStageFlags
+hk_required_subgroup_size_mesh_stages(enum agx_chip chip, bool task_shader,
+                                      bool mesh_shader)
+{
+   if (!agx_chip_gen1_mesh(chip) && !agx_chip_g17_m5(chip))
+      return 0;
+
+   return (task_shader ? VK_SHADER_STAGE_TASK_BIT_EXT : 0) |
+          (mesh_shader ? VK_SHADER_STAGE_MESH_BIT_EXT : 0);
 }
 
 /* Native ray tracing on the GEN1 runtime: G17P and G16G, decided from the

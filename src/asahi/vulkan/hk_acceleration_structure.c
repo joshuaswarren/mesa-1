@@ -846,6 +846,18 @@ static_assert(HK_AGX3_REFIT_TOP_GROUP_SIZE == HK_AGX3_REFIT_TOP_LANES &&
               "GEN1 refit top scheduling constants");
 
 const uint32_t *
+hk_gen1_agx3_plan_spirv(bool fused, bool pairs, size_t *size_B)
+{
+   if (fused) {
+      *size_B = pairs ? sizeof(agx3_plan_fused_pairs_spv)
+                      : sizeof(agx3_plan_fused_spv);
+      return pairs ? agx3_plan_fused_pairs_spv : agx3_plan_fused_spv;
+   }
+   *size_B = pairs ? sizeof(agx3_plan_pairs_spv) : sizeof(agx3_plan_spv);
+   return pairs ? agx3_plan_pairs_spv : agx3_plan_spv;
+}
+
+const uint32_t *
 hk_gen1_agx3_node_encoder_spirv(bool pairs, size_t *size_B)
 {
    *size_B = pairs ? sizeof(agx3_node_pairs_spv) : sizeof(agx3_node_spv);
@@ -1164,12 +1176,14 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
       }
       const bool last_phase = phase + 1 == plan_phases;
+      const bool need_indirect =
+         hk_agx3_plan_barrier_needs_indirect(last_phase, any_unfused);
       vk_common_CmdPipelineBarrier(
          command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-         last_phase ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
-                    : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-         0, 1, last_phase ? &barrier : &compute_barrier, 0, NULL, 0, NULL);
+         need_indirect ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                       : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+         0, 1, need_indirect ? &barrier : &compute_barrier, 0, NULL, 0, NULL);
    }
 
    /* Large TLAS builds still rely on the envelope pass to clear the instance
@@ -1281,11 +1295,14 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                   command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
          }
       }
+      /* Step 0 runs TLAS envelopes (clearing the pointer table) and BLAS node
+       * encoding; neither writes the indirect dispatch buffer written during
+       * planning, so step 1 only needs compute-to-compute visibility. */
       if (step == 0 && any_need_step_barrier)
          vk_common_CmdPipelineBarrier(
             command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-            0, 1, &barrier, 0, NULL, 0, NULL);
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &compute_barrier, 0, NULL, 0, NULL);
    }
    return VK_SUCCESS;
 }
@@ -3310,19 +3327,19 @@ hk_gen1_rq_generated_slot_matches(const uint8_t *code,
 static bool
 hk_gen1_rq_init_generated(struct hk_device *dev)
 {
-   static uint64_t rows[AGX3_RT_GEN1_RUNTIME_MAP_ROWS][3];
-   static uint8_t body[0x4000];
+   const size_t body_bytes = 0x4000;
+   uint8_t *body = malloc(body_bytes);
    uint8_t entry[AGX3_RT_GEN1_ENTRY_MAX_SIZE], constants[AGX3_RT_GEN1_DEFAULT_CONSTANTS_SIZE];
    const uint8_t *table;
    size_t body_length, entry_length, table_length;
-   dev->gen1_rq_maps = calloc(630, 3 * sizeof(uint64_t));
+   dev->gen1_rq_maps = calloc(AGX3_RT_GEN1_RUNTIME_MAP_ROWS, 3 * sizeof(uint64_t));
    dev->gen1_rq_user_image = malloc(0x60000);
-   if (!dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
+   uint64_t (*rows)[3] = (uint64_t (*)[3])dev->gen1_rq_maps;
+   if (!body || !dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
        !agx3_rt_gen1_runtime_code_map(rows) ||
        !agx3_rt_gen1_runtime_user_image(hk_gen1_ray_query_scs_layout(dev),
                                         dev->gen1_rq_user_image, 0x60000))
       goto fail;
-   memcpy(dev->gen1_rq_maps, rows, sizeof(rows));
    agx3_rt_gen1_runtime_uniforms(dev->gen1_rq_uniforms);
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
@@ -3337,29 +3354,29 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (!code || !ift) goto fail;
    memset(code, 0, 11108352);
    for (unsigned slot = 0; slot < AGX3_RT_GEN1_RUNTIME_SLOTS; ++slot) {
-      if (!agx3_rt_gen1_stub_body_generate(slot, body, sizeof(body), &body_length)) goto fail;
+      if (!agx3_rt_gen1_stub_body_generate(slot, body, body_bytes, &body_length)) goto fail;
       memcpy(code + rows[slot * 3][0], body, body_length);
       if (!agx3_rt_gen1_runtime_constants(slot, &table, &table_length) || table_length > rows[slot * 3 + 1][1])
          goto fail;
       memcpy(code + rows[slot * 3 + 1][0], table, table_length);
    }
-   if (!agx3_rt_gen1_instance_push_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_instance_push_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_instance_push_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][0], table, table_length);
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
-      if (!agx3_rt_gen1_clique_body_generate(slot, body, sizeof(body), &body_length)) goto fail;
+      if (!agx3_rt_gen1_clique_body_generate(slot, body, body_bytes, &body_length)) goto fail;
       memcpy(code + rows[slot * 3][0], body, body_length);
    }
    if (!agx3_rt_gen1_default_body_generate(body, &body_length)) goto fail;
    agx3_rt_gen1_default_constants(constants);
    memcpy(code + rows[0][0], body, body_length);
    memcpy(code + rows[1][0], constants, sizeof(constants));
-   if (!agx3_rt_gen1_triangle_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_triangle_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_triangle_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][0], table, table_length);
-   if (!agx3_rt_gen1_aabb_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_aabb_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_aabb_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3 + 1][0], table, table_length);
@@ -3374,20 +3391,20 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    agx3_rt_gen1_default_constants(constants);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, 0, body, body_length, constants, sizeof(constants)))
       goto fail;
-   if (!agx3_rt_gen1_triangle_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_triangle_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_triangle_constants(&table, &table_length);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3_RT_GEN1_TRIANGLE_SLOT, body, body_length, table, table_length))
       goto fail;
-   if (!agx3_rt_gen1_aabb_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_aabb_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_aabb_constants(&table, &table_length);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3_RT_GEN1_AABB_SLOT, body, body_length, table, table_length))
       goto fail;
-   if (!agx3_rt_gen1_instance_push_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_instance_push_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_instance_push_constants(&table, &table_length);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3_RT_GEN1_INSTANCE_PUSH_SLOT, body, body_length, table, table_length))
       goto fail;
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
-      if (!agx3_rt_gen1_clique_body_generate(slot, body, sizeof(body), &body_length) ||
+      if (!agx3_rt_gen1_clique_body_generate(slot, body, body_bytes, &body_length) ||
           !agx3_rt_gen1_runtime_constants(slot, &table, &table_length) ||
           !hk_gen1_rq_generated_slot_matches(code, rows, slot, body, body_length, table, table_length))
          goto fail;
@@ -3396,16 +3413,18 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
       util_flush_range(code, 11108352);
       util_flush_range(ift, 0x4000);
    }
-   for (unsigned i = 0; i < 630; i++) {
+   for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;
       if (agx_bo_bind(&dev->dev, dev->gen1_rq_code, r[2], r[1], r[0],
                       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
          goto fail;
       dev->gen1_rq_bound_maps++;
    }
+   free(body);
    dev->gen1_native_rq = true;
    return true;
 fail:
+   free(body);
    hk_gen1_rq_finish(dev);
    return false;
 }
@@ -3680,8 +3699,10 @@ hk_cmd_build_acceleration_structures(
    cmd->state.as_build_recording = agx_chip_gen1_rt(dev->dev.chip);
    /* Launches of separate build calls, or of a build and the application's
     * work before it, never overlap (hk_dispatch_g17p_native()). */
-   if (cmd->current_cs.cs)
+   if (cmd->current_cs.cs) {
       cmd->current_cs.cs->app_dispatch_end = NULL;
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+   }
 
    /* A build binds its own compute pipelines and push constants, so the
     * application's compute state has to survive it. */
@@ -3726,8 +3747,10 @@ hk_cmd_build_acceleration_structures(
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.as_build_recording = was_as_build;
    cmd->sync.as_build = was_sync_as_build;
-   if (cmd->current_cs.cs)
+   if (cmd->current_cs.cs) {
       cmd->current_cs.cs->app_dispatch_end = NULL;
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+   }
    hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
@@ -3742,6 +3765,7 @@ hk_CmdBuildAccelerationStructuresKHR(
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
+   hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdBuildAccelerationStructuresKHR(commandBuffer, infoCount, pInfos, ppBuildRangeInfos);
@@ -3761,6 +3785,7 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
    const uint32_t *const *ppMaxPrimitiveCounts)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    uint32_t geometry_count = 0;
    for (uint32_t i = 0; i < infoCount; ++i)
       geometry_count += pInfos[i].geometryCount;
@@ -3929,6 +3954,7 @@ hk_CmdCopyAccelerationStructureKHR(
    VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
+   hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdCopyAccelerationStructureKHR(commandBuffer, info);
@@ -4037,6 +4063,7 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    const VkCopyAccelerationStructureToMemoryInfoKHR *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
+   hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(commandBuffer, info);
@@ -4079,6 +4106,7 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    const VkCopyMemoryToAccelerationStructureInfoKHR *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
+   hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(commandBuffer, info);
@@ -4358,7 +4386,7 @@ hk_BuildAccelerationStructuresKHR(
             sizes.updateScratchSize : sizes.buildScratchSize;
       struct agx_bo *staging = hk_host_as_bo(&run, bytes, true, "Host AS build input");
       struct agx_bo *scratch = hk_host_as_bo(&run, scratch_bytes, false, "Host AS build scratch");
-      if (!staging || !scratch) {
+      if (!staging || !scratch || !staging->va || !scratch->va) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto out;
       }
@@ -4368,9 +4396,12 @@ hk_BuildAccelerationStructuresKHR(
          goto out;
       }
       const uint32_t first = k - info->geometryCount;
-      hk_host_as_stage_geometries(info->geometryCount, geometries + first,
-                                  ranges + first, layouts + first, map,
-                                  staging->va->addr, bytes);
+      if (!hk_host_as_stage_geometries(info->geometryCount, geometries + first,
+                                       ranges + first, layouts + first, map,
+                                       staging->va->addr, bytes)) {
+         result = vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+         goto out;
+      }
       infos[i].scratchData.deviceAddress = scratch->va->addr;
    }
 
