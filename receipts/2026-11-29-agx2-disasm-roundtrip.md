@@ -71,3 +71,13 @@ an assembler gap. No encoding in the shipped set fails to reassemble.
 
 - `src/asahi/isa/test/asm.py` — spec-driven reassembler.
 - `src/asahi/isa/test-roundtrip.py` — harness + report.
+
+## Verification pass (2026-12-07, lane w7M, row R76 hand-check)
+
+Fresh run at this commit (`python3 test-roundtrip.py test/cases.txt`):
+
+```
+555 cases: 445 identical, 110 ambiguous, 0 mismatch, 0 unassembled, 0 disasm errors
+```
+
+Same numbers as the receipt above; the result reproduces.
