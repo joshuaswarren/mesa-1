@@ -665,6 +665,25 @@ TEST_F(AGX3PackBinary, StraightLineALU)
    }
 }
 
+/* omarchy-mlx#1692: on agx3c the compact no-modifier f32 forms bound every
+ * register operand at 128, so a plain fadd/fmul/ffma or roundeven that RA
+ * placed in the upper half of the 256-entry file was refused outright while
+ * agx3b packed it. The G17G runtime falu and f32rint forms carry the whole
+ * file; shapes outside the compact reach take those routes. These are the
+ * exact shapes the R75 fuzzer reported (minus its waits). */
+TEST_F(AGX3PackBinary, G17GWideRegisterPlainF32Alu)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   auto r = [](unsigned v) { return agx_register(v, AGX_SIZE_32); };
+   agx_fmul_to(b, r(12), r(158), r(86));
+   agx_ffma_to(b, r(0), r(170), r(158), r(186));
+   agx_fadd_to(b, r(4), r(130), r(2));
+   agx_roundeven_to(b, r(172), r(40));
+   agx_roundeven_to(b, r(40), r(172));
+   agx_stop(b);
+   pack(b);
+}
+
 /* The compact register+minifloat multiply encodes an empty wait, one arbitrary
  * slot, or the native slots1+2 pair -- nothing else. An operation that reads
  * one async result and overwrites another waits two unrelated slots, and used

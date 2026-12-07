@@ -59,6 +59,18 @@ static bool g_edge = true;
  * agx3c. One roll in 32 probes an odd or out-of-range number instead. */
 
 static unsigned g_reg_bound = 192;
+static enum agx_isa_encoding g_enc = AGX_ISA_ENCODING_AGX3B;
+
+/* An operand the compact forms cannot hold but the runtime falu/f32rint
+ * forms can: even, in the file's upper half. Grounded on agx3c after
+ * omarchy-mlx#1692; on agx3b the wide-alu pick keeps its proven
+ * <192 band. */
+static agx_index
+wide_reg(uint64_t *s)
+{
+   const unsigned hi = g_enc == AGX_ISA_ENCODING_AGX3C ? 64 : 32;
+   return agx_register(128 + 2 * (next64(s) % hi), AGX_SIZE_32);
+}
 
 static agx_index
 rnd_reg_sz(uint64_t *s, enum agx_size sz)
@@ -100,7 +112,7 @@ rnd_imm(uint64_t *s)
    }
 }
 
-#define N_OPS 14
+#define N_OPS 15
 
 static const char *
 emit(uint64_t *s, agx_builder *b, unsigned op)
@@ -199,6 +211,28 @@ emit(uint64_t *s, agx_builder *b, unsigned op)
       agx_fcmpsel_to(b, rnd_reg32(s), a, c, t0, t1, cond);
       return "fcmpsel";
    }
+   case 14: {
+      /* Plain f32 ALU with operands in the file's upper half -- the
+       * refusal class the first strict run found (omarchy-mlx#1692):
+       * fadd/fmul/ffma through the runtime falu forms, roundeven through
+       * f32rint's runtime entry. */
+      switch (next64(s) % 4) {
+      case 0:
+         agx_fadd_to(b, wide_reg(s), wide_reg(s), wide_reg(s));
+         break;
+      case 1:
+         agx_fmul_to(b, wide_reg(s), wide_reg(s), wide_reg(s));
+         break;
+      case 2:
+         agx_ffma_to(b, wide_reg(s), wide_reg(s), wide_reg(s),
+                     wide_reg(s));
+         break;
+      default:
+         agx_roundeven_to(b, wide_reg(s), wide_reg(s));
+         break;
+      }
+      return "wide-alu";
+   }
    default: {
       /* The four grounded NIR cast forms dominate; two ungrounded
        * mode/round pairs stay in the mix as edge probes. */
@@ -276,8 +310,10 @@ main(int argc, char **argv)
       key.dev.chip = AGX_CHIP_G17P;
 
       /* agx3c's grounded select-core f32 forms bound operands at 128;
-       * agx3b's iadd/asr band at 192. */
+       * agx3b's iadd/asr band at 192. The wide-alu op reaches [128, 256)
+       * through the runtime forms (omarchy-mlx#1692). */
       g_reg_bound = encs[e] == AGX_ISA_ENCODING_AGX3C ? 128 : 192;
+      g_enc = encs[e];
 
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
