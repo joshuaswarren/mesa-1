@@ -103,6 +103,17 @@ def reassemble(asm, length):
             if instr.length_spec is not None:
                 idx = instr.length.index(length)
                 word |= insert_bits(instr.length_spec.bits, idx)
+
+            # Overlapping operand fields admit words that decode as a
+            # DIFFERENT instruction (e.g. 'load r0, du64, ...' assembling to
+            # a word that decodes as 'load r0_r1, du64, ...'). A candidate
+            # only counts when it decodes back to exactly this text at this
+            # length; otherwise the set reports semantically different
+            # encodings as reserved/don't-care alternatives.
+            wlen, wtxt = disasm(word)
+            if wtxt != asm or wlen != length:
+                continue
+
             words.add(word)
             if len(words) > MAX_WORDS:
                 return words

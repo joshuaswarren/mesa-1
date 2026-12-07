@@ -81,3 +81,32 @@ Fresh run at this commit (`python3 test-roundtrip.py test/cases.txt`):
 ```
 
 Same numbers as the receipt above; the result reproduces.
+
+## Correction (2026-12-07, lane w88, Codex P2 finding)
+
+The harness accepted every composed candidate word without re-decoding it,
+while the Reassemble section above claims each candidate "verifies every
+candidate by running it back through the real decoder". That word-level
+check was missing: overlapping operand fields admit words whose individual
+fields are valid but whose composition decodes as a different instruction
+(for example `load r0, du64, 0, i32, x, a` assembling to a word that
+decodes as `load r0_r1, du64, 0, i32, xy, a`). 409 such invalid candidates
+were admitted, and 23 cases were classified ambiguous on the strength of
+those invalid alternatives.
+
+`test-roundtrip.py` now re-decodes each complete candidate word and keeps
+it only when the decoded text and length match the requested form.
+Corrected run at the same commit plus this fix:
+
+```
+555 cases: 468 identical, 87 ambiguous, 0 mismatch, 0 unassembled, 0 disasm errors
+```
+
+- **468 / 555 byte-identical** (was 445): the 23 misclassified cases move
+  to identical — their extra candidates decoded to semantically different
+  encodings and are no longer counted.
+- **87 / 555 ambiguous** (was 110): every remaining alternative now
+  provably re-decodes to the same text, so these are genuine lossy bits.
+  Current groups: 58x bit 25 (`load r0_r1_r2_r3, du8, ... xyzw`), 28x
+  bit 22 (`smpf ... auto_lod/gather_*`), 1x bit 4 (`ballot`).
+- 0 mismatch / 0 unassembled / 0 disasm errors, unchanged.
