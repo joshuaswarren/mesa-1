@@ -18117,9 +18117,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     * some programs an occupancy step. M5 compute programs keep their
     * schedule. */
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
-       ((nir->info.stage == MESA_SHADER_COMPUTE &&
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2) ||
-        ctx->m5_hoist_loads)) {
+       ctx->m5_hoist_loads) {
       AGX_PASS(ctx, agx_hoist_loads);
    }
 
