@@ -109,7 +109,7 @@ check "missing Risk fails" '! PR_BODY="${GOOD/\*\*Risk:\*\* two-way · M4 Pro/}"
 check "Risk without a door fails" '! PR_BODY="${GOOD/two-way · /}" text'
 check "Risk without Macs fails" '! PR_BODY="${GOOD/ · M4 Pro/}" text'
 check "Risk 'one-way door, all Macs' passes" 'PR_BODY="${GOOD/two-way · M4 Pro/one-way door, all Macs}" text'
-check "Assisted-by line in the body fails" '! PR_BODY="$GOOD
+check "Assisted-by line in the body passes" 'PR_BODY="$GOOD
 Assisted-by: LLM (Claude:Opus 5.5)" text'
 check "Generated-with footer fails" '! PR_BODY="$GOOD
 Generated with [Claude Code](https://claude.com/claude-code)" text'
@@ -118,6 +118,7 @@ check "attribution inside a template comment is ignored" 'PR_BODY="$GOOD<!-- Ass
 check "prose naming the rule passes" 'PR_BODY="$GOOD
 CI rejects \`Assisted-by:\` lines." text'
 printf "commit 1234567890abcdef\nfix\n\nSigned-off-by: A <a@example.org>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n" > "$WORK/agent"
+printf "commit 1234567890abcdef\nfix\n\nSigned-off-by: A <a@example.org>\nAssisted-by: LLM (X)\n" > "$WORK/assisted"
 printf "commit 1234567890abcdef\nfix\n\nCo-authored-by: Jane Doe <jane@example.org>\nSigned-off-by: A <a@example.org>\n" > "$WORK/human"
 check "human names that contain tool words pass" 'PR_BODY="$GOOD
 Co-authored-by: Devin Smith <d@example.org>
@@ -130,6 +131,7 @@ Assisted-by: LLM (X)
 check "Copilot co-author fails" '! PR_BODY="$GOOD
 Co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>" text'
 check "agent co-author in a commit fails" '! COMMITS_FILE="$WORK/agent" PR_BODY="$GOOD" text'
+check "Assisted-by in a commit fails" '! COMMITS_FILE="$WORK/assisted" PR_BODY="$GOOD" text'
 check "human co-author in a commit passes" 'COMMITS_FILE="$WORK/human" PR_BODY="$GOOD" text'
 check "older pull request only warns" 'CREATED=2026-11-20T00:00:00Z PR_BODY="hello" text'
 check "draft only warns" 'PR_DRAFT=true PR_BODY="hello" text'
