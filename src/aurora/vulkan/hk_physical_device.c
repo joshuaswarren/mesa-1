@@ -2627,32 +2627,16 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 }
 
-/* Whether the running kernel accepts DRM_ASAHI_BIND_CACHED on this VM.
- * The flag is refused with EOPNOTSUPP on firmware without a qualified
- * cached-mapping teardown (everything but T8152/module 1134's is_no_peer).
- * Probe once at device init with a scratch VA on a scratch BO.
- */
+/* Whether the running kernel takes cached GPU bindings on this VM: the
+ * init-time probe result on drm/asahi, always true on drm/aurora v2.
+ * Virtio devices have no cached-bind path (a different bo_alloc). */
 static bool
 hk_cached_binds_supported(struct agx_device *dev)
 {
-   struct agx_va *va = agx_va_alloc(dev, 16384, 16384, 0, 0);
-   if (!va)
+   if (dev->is_virtio)
       return false;
 
-   struct agx_bo *bo =
-      agx_bo_create(dev, 16384, 0, AGX_BO_READONLY, "cached-bind probe");
-   if (!bo) {
-      agx_va_free(dev, va, false);
-      return false;
-   }
-
-   bool supported =
-      agx_bo_bind(dev, bo, va->addr, 16384, 0,
-                  DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_CACHED) == 0;
-
-   agx_bo_unreference(dev, bo);
-   agx_va_free(dev, va, supported);
-   return supported;
+   return agx_has_gpu_cached_binds(dev);
 }
 
 VkResult
