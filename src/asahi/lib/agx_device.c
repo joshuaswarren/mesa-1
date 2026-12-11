@@ -263,6 +263,20 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          errno = saved_errno;
          return ret;
       }
+      /* A lone CACHED bind refused with EINVAL or EOPNOTSUPP is the flag's
+       * designed capability answer, not a fault: kernels predating the flag
+       * answer EINVAL on the unknown bit, kernels with it answer EOPNOTSUPP
+       * when the firmware has no qualified cached-mapping teardown
+       * (asahi_drm.h @DRM_ASAHI_BIND_CACHED). The init-time probe's own
+       * refusal is already quieted by quiet_vm_bind_errors; a real
+       * cached-type allocation refused outside that window surfaces one as a
+       * VkResult -- printing it as an ioctl failure reads as a crash cause.
+       * Keep the diagnostic for everything else. */
+      if (count == 1 && (ops[0].flags & DRM_ASAHI_BIND_CACHED) != 0 &&
+          (saved_errno == EINVAL || saved_errno == EOPNOTSUPP)) {
+         errno = saved_errno;
+         return ret;
+      }
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
               strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
       for (uint32_t i = 0; i < count; ++i) {
