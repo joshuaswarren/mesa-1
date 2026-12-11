@@ -112,7 +112,7 @@ rnd_imm(uint64_t *s)
    }
 }
 
-#define N_OPS 15
+#define N_OPS 16
 
 static const char *
 emit(uint64_t *s, agx_builder *b, unsigned op)
@@ -221,11 +221,12 @@ emit(uint64_t *s, agx_builder *b, unsigned op)
        * mode only and stay out of the strict run. */
       if (!g_edge) {
          agx_index dst = rnd_reg32(s), val = rnd_reg32(s), cnt = rnd_reg32(s);
-         if (next64(s) & 1)
+         bool use_ushr = next64(s) & 1;
+         if (use_ushr)
             agx_ushr_to(b, dst, val, cnt);
          else
             agx_asr_to(b, dst, val, cnt);
-         return next64(s) & 1 ? "ushr-reg" : "asr-reg";
+         return use_ushr ? "ushr-reg" : "asr-reg";
       }
       agx_index dst = rnd_reg32(s), val = rnd_reg32(s), cnt = rnd_reg32(s);
       uint64_t mask = next64(s) % 33;
