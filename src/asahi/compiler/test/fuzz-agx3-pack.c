@@ -211,6 +211,35 @@ emit(uint64_t *s, agx_builder *b, unsigned op)
       agx_fcmpsel_to(b, rnd_reg32(s), a, c, t0, t1, cond);
       return "fcmpsel";
    }
+   case 13: {
+      /* Dynamic-count shifts (#81's class). The compiler's real dynamic
+       * shift on agx3b/agx3c lowers to the dedicated ushr/shr forms with
+       * a register amount -- those must ground. The bfi/bfeil spellings
+       * with a register count ground only on agx3d/G18G ("the all-half
+       * srl/sll are pinned by G17G/G18G witnesses only", #81); on
+       * agx3b/agx3c they are designed refusals, so they probe in edge
+       * mode only and stay out of the strict run. */
+      if (!g_edge) {
+         agx_index dst = rnd_reg32(s), val = rnd_reg32(s), cnt = rnd_reg32(s);
+         if (next64(s) & 1)
+            agx_ushr_to(b, dst, val, cnt);
+         else
+            agx_asr_to(b, dst, val, cnt);
+         return next64(s) & 1 ? "ushr-reg" : "asr-reg";
+      }
+      agx_index dst = rnd_reg32(s), val = rnd_reg32(s), cnt = rnd_reg32(s);
+      uint64_t mask = next64(s) % 33;
+      if (g_edge && (next64(s) & 1)) {
+         enum agx_size sz = (next64(s) & 1) ? AGX_SIZE_16 : AGX_SIZE_32;
+         val = rnd_reg_sz(s, sz);
+         cnt = rnd_reg_sz(s, sz);
+      }
+      if (next64(s) & 1)
+         agx_bfi_to(b, dst, agx_immediate(0), val, cnt, mask);
+      else
+         agx_bfeil_to(b, dst, agx_immediate(0), val, cnt, mask);
+      return "dyn-shift-edge";
+   }
    case 14: {
       /* Plain f32 ALU with operands in the file's upper half -- the
        * refusal class the first strict run found (omarchy-mlx#1692):
