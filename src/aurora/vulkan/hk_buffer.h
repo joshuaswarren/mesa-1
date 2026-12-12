@@ -125,6 +125,11 @@ struct hk_buffer {
    /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
     * an address. */
    struct list_head descriptor_buffer_link;
+
+   /** Handle types from VkExternalMemoryBufferCreateInfo at creation:
+    * a buffer whose memory can leave the process never takes the cached
+    * weights type, which hk_AllocateMemory refuses exportable handles on. */
+   VkExternalMemoryHandleTypeFlags external_handle_types;
 };
 
 /* Tracked direct bindings keep their memory link until destruction/free.

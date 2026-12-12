@@ -2931,19 +2931,11 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    sysmem.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
    pdev->mem_heaps[sysmem_heap_idx] = sysmem;
 
-   /* A pure DEVICE_LOCAL type (not host-visible): BOs bound from it carry
-    * cacheable GPU translations (DRM_ASAHI_BIND_CACHED). Uncached user
-    * mappings cap the GPU's DRAM read rate far below the SoC's bandwidth;
-    * cached mappings only lose coherence with CPU writes, which a
-    * non-host-visible type never sees — the GPU populates them itself. */
-   pdev->cached_weights_type = UINT8_MAX;
-   if (hk_cached_binds_supported(&pdev->dev)) {
-      pdev->cached_weights_type = pdev->mem_type_count;
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-   }
+   /* hk_init_memory_types puts the pure DEVICE_LOCAL type first wherever
+    * the kernel can map it GPU-cached (or drirc asks): index 0 is the
+    * cached weights type exactly when the kernel takes cached binds. */
+   pdev->cached_weights_type =
+      hk_cached_binds_supported(&pdev->dev) ? 0 : UINT8_MAX;
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    hk_init_memory_types(pdev, sysmem_heap_idx);
