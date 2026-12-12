@@ -810,6 +810,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if ((mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) ||
           hk_physical_device_instance(pdev)->drirc.debug.zero_vram)
          flags |= AGX_BO_ZERO_ON_REUSE;
+      /* Clearing a reused BO is a CPU memset that cached GPU mappings do
+       * not snoop: a zero-initialized cached allocation needs fresh
+       * kernel-zeroed pages, never a cache-reused BO. */
+      if (flags & AGX_BO_GPU_CACHED && flags & AGX_BO_ZERO_ON_REUSE)
+         flags |= AGX_BO_NO_CACHE;
 
       /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
        * from dev->live_bo_size_counter so that counter isolates driver-internal
