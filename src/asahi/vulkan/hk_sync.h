@@ -699,6 +699,21 @@ bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
  * when their first scopes hold no device work. */
 uint8_t hk_sync_host_flush_kinds(const VkDependencyInfo *info);
 
+/* The kinds a submission ends with the memory-scoped flush for: the kinds
+ * its command buffers deferred for the host, and every kind when the
+ * submission signals. A signal publishes the submission's writes to whatever
+ * waits on it, on this queue or another, but an out-sync follows command
+ * completion, which the producing stream's own VISIBLE_COMPLETION does not
+ * delay far enough for a waiting queue's reads (hk_queue.c). */
+static inline uint8_t
+hk_submit_host_flush_kinds(uint8_t deferred, uint32_t signal_count,
+                           const uint32_t sq_count[HK_SYNC_NUM_SQ])
+{
+   if (signal_count && (sq_count[HK_SYNC_VDM] || sq_count[HK_SYNC_CDM]))
+      deferred |= HK_SYNC_ALL;
+   return deferred;
+}
+
 /* Defer the host availability a dependency asks for to the submission:
  * nothing is recorded, so a barrier-only command buffer stays without
  * streams. */

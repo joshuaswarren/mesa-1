@@ -1966,6 +1966,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
       }
    }
+   host_flush_kinds = hk_submit_host_flush_kinds(
+      host_flush_kinds, submit->signal_count, sq_count);
    const bool host_flush = host_flush_kinds != 0;
    const unsigned stream_count = sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM];
 
