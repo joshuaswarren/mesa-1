@@ -1914,23 +1914,27 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * g18_compute_stream_max (64 KiB with the G18 admission patch); at
        * the cap the stream terminates and seals, and the next dispatch
        * rotates to a fresh stream (dispatch_grid's g18_dispatch_sealed
-       * check). The default 8 is the validated ceiling for real-model
-       * graphs: larger flat grids stall the firmware's multi-launch
-       * completion accounting above 9 launches per stream
-       * (G18_RECOVERY_PB restart loop -> G18_APP_JOB_FAILED EIO), while
-       * small grids survive any batch. Raise the default only after that
-       * stall is root-caused. The M6 bisection in
-       * docs/asahi/g18g-batch-bisection.md disproves the
-       * launches-per-stream framing: batch 4 and batch 8 wedge at the
-       * identical submission ordinal=2557 (nodes=51 work=41026), while
-       * batch 1 survives only because it is too slow to reach that
-       * ordinal in the window. The defect is a fixed submission
-       * ordinal, not a stream-size ceiling. */
-      /* Clamped to 1400 so the stream stays under the kernel's 64 KiB
-       * g18_compute_stream_max even with an oversized user value
+       * check). The >9-launch stall that justified the old default of 8
+       * was a mis-sized stream plan: last-wins resource words
+       * under-sized streams whose last launch was small. rel31's
+       * running-max g18_compute_resources merge (#55, #67) removed that
+       * failure mode; streams of hundreds of launches (grids to 65536)
+       * now run clean, and the turnaround probe on M6 measured
+       * ~149 -> ~28 us/dispatch moving 8 -> 64 launches per stream
+       * (mask-insensitive, per the DEC-13 turnaround matrix). The M6
+       * bisection in docs/asahi/g18g-batch-bisection.md still stands:
+       * the ordinal=2557 wedge is a fixed submission ordinal, not a
+       * stream-size ceiling, so this default does not move that wedge
+       * either way — it only removes per-token stream-boundary cost
+       * before it. */
+      /* Default 512: captures the measured knee of the batch sweep
+       * while staying well under the kernel's 64 KiB
+       * g18_compute_stream_max (~600-1000 launches depending on record
+       * size). Clamped to 1400 so the stream stays under the kernel's
+       * 64 KiB g18_compute_stream_max even with an oversized user value
        * (w7Q PR-10 smaller finding). */
       const uint32_t batch_limit =
-         MIN2(debug_get_num_option("HK_G18_BATCH", 8), 1400);
+         MIN2(debug_get_num_option("HK_G18_BATCH", 512), 1400);
       /* Every launch of the stream merges into its resource words
        * (hk_g18_resources.h). local_bytes is in 4-byte elements at
        * version 1 (the kernel scales the field by four for legacy
