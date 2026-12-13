@@ -47,17 +47,36 @@ jobs:
           sparse-checkout: .github/aurora
           sparse-checkout-cone-mode: false
 
+      # The sparse checkout can come up empty when the default branch
+      # predates .github/aurora (forks, stale mirrors). A missing script
+      # means bash exits 127, so the steps below run only when it exists;
+      # on this repository itself a missing script is a real regression
+      # and fails loudly.
+      - name: Report a missing policy script
+        if: hashFiles('.github/aurora/agent-policy.sh') == ''
+        run: |
+          if [ "${{ github.repository_owner }}" = 'aurora-silicon' ]; then
+            echo "::error::.github/aurora/agent-policy.sh is missing on $DEFAULT_BRANCH"
+            exit 1
+          fi
+          echo "::notice::no .github/aurora/agent-policy.sh on $DEFAULT_BRANCH; nothing to check"
+
       # Forks run this workflow too; only this repository heals branches.
       - name: Heal the pushed branch
-        if: github.event_name == 'push' && github.repository_owner == 'aurora-silicon'
+        if: >-
+          github.event_name == 'push' && github.repository_owner == 'aurora-silicon'
+          && hashFiles('.github/aurora/agent-policy.sh') != ''
         run: bash .github/aurora/agent-policy.sh push "${GITHUB_REF_NAME}"
 
       - name: Sweep every branch
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.repository_owner == 'aurora-silicon'
+        if: >-
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+          && github.repository_owner == 'aurora-silicon'
+          && hashFiles('.github/aurora/agent-policy.sh') != ''
         run: bash .github/aurora/agent-policy.sh sweep
 
       - name: Check the pull request
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && hashFiles('.github/aurora/agent-policy.sh') != ''
         env:
           POLICY_CHANGE_OK: ${{ contains(github.event.pull_request.labels.*.name, 'agent-policy-change') && '1' || '0' }}
         run: >-
@@ -80,4 +99,10 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Run agent-policy-test.sh
+        if: hashFiles('.github/aurora/agent-policy-test.sh') != ''
         run: bash .github/aurora/agent-policy-test.sh
+      - name: Report a missing selftest
+        if: hashFiles('.github/aurora/agent-policy-test.sh') == ''
+        run: >-
+          echo "::notice::this pull request does not carry
+          .github/aurora/agent-policy-test.sh; nothing to self-test"
