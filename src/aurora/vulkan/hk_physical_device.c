@@ -2932,10 +2932,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    pdev->mem_heaps[sysmem_heap_idx] = sysmem;
 
    /* hk_init_memory_types puts the pure DEVICE_LOCAL type first wherever
-    * the kernel can map it GPU-cached (or drirc asks): index 0 is the
-    * cached weights type exactly when the kernel takes cached binds. */
+    * the kernel can map it GPU-cached (or drirc asks). Only the
+    * GPU-cached case makes its BOs carry AGX_BO_GPU_CACHED -- the same
+    * condition AllocateMemory flags on -- so it alone decides whether
+    * index 0 is the cached weights type. */
+   pdev->has_cached_weights_type = agx_has_gpu_cached_binds(&pdev->dev);
    pdev->cached_weights_type =
-      hk_cached_binds_supported(&pdev->dev) ? 0 : UINT8_MAX;
+      pdev->has_cached_weights_type ? 0 : UINT8_MAX;
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    hk_init_memory_types(pdev, sysmem_heap_idx);

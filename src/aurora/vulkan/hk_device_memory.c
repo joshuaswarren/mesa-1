@@ -334,8 +334,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       if (agx_has_gpu_cached_binds(&pdev->dev) &&
           !(pdev->mem_types[t].propertyFlags &
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-         continue;
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))         continue;
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -653,7 +652,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * External handles let another client CPU-write them, so they are
     * refused on this type. */
    const bool cached_binds =
-      pdev->cached_weights_type < pdev->mem_type_count &&
+      pdev->has_cached_weights_type &&
       pAllocateInfo->memoryTypeIndex == pdev->cached_weights_type;
    if (cached_binds && handle_types)
       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,

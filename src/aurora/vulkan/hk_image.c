@@ -2758,8 +2758,7 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
             memory_types |= BITFIELD_BIT(i);
       }
-   }
-   bool sparse =
+   }   bool sparse =
       image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
 
