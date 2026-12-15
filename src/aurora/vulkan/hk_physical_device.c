@@ -2627,18 +2627,6 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 }
 
-/* Whether the running kernel takes cached GPU bindings on this VM: the
- * init-time probe result on drm/asahi, always true on drm/aurora v2.
- * Virtio devices have no cached-bind path (a different bo_alloc). */
-static bool
-hk_cached_binds_supported(struct agx_device *dev)
-{
-   if (dev->is_virtio)
-      return false;
-
-   return agx_has_gpu_cached_binds(dev);
-}
-
 VkResult
 hk_create_drm_physical_device(struct vk_instance *_instance,
                               drmDevicePtr drm_device,

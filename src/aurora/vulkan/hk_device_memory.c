@@ -334,7 +334,8 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       if (agx_has_gpu_cached_binds(&pdev->dev) &&
           !(pdev->mem_types[t].propertyFlags &
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))         continue;
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -1176,11 +1177,6 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    const VkDeviceSize offset = pMemoryMapInfo->offset;
    const VkDeviceSize size = vk_device_memory_range(
       &mem->vk, pMemoryMapInfo->offset, pMemoryMapInfo->size);
-
-   /* A CPU store on a cached mapping never reaches the GPU-side cache. */
-   if (mem->bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
-      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
-                       "cached DEVICE_LOCAL memory is not host visible");
 
    void *fixed_addr = NULL;
    if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
