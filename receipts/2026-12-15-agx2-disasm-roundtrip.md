@@ -23,15 +23,23 @@ cd src/asahi/isa && python3 test-roundtrip.py test/cases.txt
 ## Result at `99380d30d54`
 
 ```
-555 cases: 445 identical, 110 ambiguous, 0 mismatch, 0 unassembled,
+555 cases: 468 identical, 87 ambiguous, 0 mismatch, 0 unassembled,
 0 disasm errors
 ```
 
-Identical to the first measure — no drift in the shipped set, the
-spec, or the harness. The 110 ambiguous cases remain the documented
-don't-care bits invisible to the printed form; every original word is
-inside its reassembly candidate set (see the first receipt for the
-bit-position groups).
+This matches the corrected counts in the first receipt's 2026-12-07
+correction section (lane w88): the merged #89 harness re-decodes every
+candidate word, so the pre-correction 445/110 split no longer applies.
+The 87 ambiguous cases remain the documented don't-care bits invisible
+to the printed form; every original word is inside its reassembly
+candidate set (see the first receipt for the bit-position groups).
+
+## Correction (2026-12-16, lane wB1)
+
+This refresh originally quoted 445/110 — the pre-correction counts from
+the first receipt's headline — instead of re-running the merged harness.
+Independent re-run at `99380d30d54` on the merged code gives 468/87,
+deterministic across `PYTHONHASHSEED` values; corrected above.
 
 ## Notes for the next measure
 
