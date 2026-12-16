@@ -3100,23 +3100,29 @@ agx3_alu_add_sat16(enum agx_isa_encoding enc, uint16_t dest,
 
 /* The scalar-half isub point is the iadd layout above: slot A at f16 with
  * cache/discard f25/f27, slot B at f31 with f40/f42, destination cache f11
- * and waits f45..f50. Both register slots end below half 192. */
+ * and waits f45..f50. Both register slots end below half 192. M5 uses the
+ * isub32 row with the same field vector plus base f44/f45, waits moving to
+ * f46..f53 and a 256-half bound. */
 static bool
 agx3_alu_isub16(enum agx_isa_encoding enc, uint16_t dest, bool zero_minuend,
                 const uint16_t src[2], const enum agx3_alu_hint hints[2],
                 bool dest_cache, uint16_t wait_mask,
                 uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || dest >= 192 ||
-       (!zero_minuend && src[0] >= 192) || src[1] >= 192 ||
-       (unsigned)hints[0] > AGX3_ALU_HINT_CACHE ||
-       (unsigned)hints[1] > AGX3_ALU_HINT_CACHE || (wait_mask & ~0x3fu))
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned limit = m5 ? 256 : 192;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !out || !len ||
+       dest >= limit || (!zero_minuend && src[0] >= limit) ||
+       src[1] >= limit || (unsigned)hints[0] > AGX3_ALU_HINT_CACHE ||
+       (unsigned)hints[1] > AGX3_ALU_HINT_CACHE ||
+       (wait_mask >> (m5 ? 8 : 6)))
       return false;
 
    const struct agx3_field_kv base[] = {
       {9, 2}, {10, 1}, {23, zero_minuend ? 1 : 2}, {24, 1}, {38, 2}, {39, 1},
+      {44, 3}, {45, 100},
    };
-   struct agx3_field_kv fields[14] = {
+   struct agx3_field_kv fields[16] = {
       {2, dest}, {11, dest_cache}, {31, src[1]},
       {40, hints[1] == AGX3_ALU_HINT_CACHE},
       {42, hints[1] == AGX3_ALU_HINT_DISCARD},
@@ -3128,10 +3134,11 @@ agx3_alu_isub16(enum agx_isa_encoding enc, uint16_t dest, bool zero_minuend,
       fields[n++] =
          (struct agx3_field_kv){27, hints[0] == AGX3_ALU_HINT_DISCARD};
    }
-   for (unsigned i = 0; i < 6; ++i)
+   for (unsigned i = 0; i < (m5 ? 8 : 6); ++i)
       if (wait_mask & (1u << i))
-         fields[n++] = (struct agx3_field_kv){45 + i, 1};
-   return agx3_bind_compose(enc, "isub", 0, base, 6, fields, n, out, len);
+         fields[n++] = (struct agx3_field_kv){(m5 ? 46 : 45) + i, 1};
+   return agx3_bind_compose(enc, m5 ? "isub32" : "isub", 0, base,
+                            m5 ? 8 : 6, fields, n, out, len);
 }
 
 bool

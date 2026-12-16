@@ -2869,7 +2869,21 @@ test_native_sub16(void)
    exact(out, len, "1f215402020008001504");
    assert(agx3_alu_neg16(B, 3, 2, D, true, 1u << 5, out, &len));
    exact(out, len, "1f015603030008001504");
-   assert(!agx3_alu_neg16(AGX_ISA_ENCODING_AGX3C, 2, 2, D, false, 0,
+
+   /* M5 encodes the same shapes on the isub32 row: 256-half bound and
+    * eight wait slots instead of six. */
+   const enum agx_isa_encoding C17 = AGX_ISA_ENCODING_AGX3C;
+   assert(agx3_alu_neg16(C17, 2, 2, D, false, 0, out, &len));
+   assert(agx3_alu_neg16(C17, 255, 255, C, true, 0xff, out, &len));
+   assert(agx3_alu_sub16(C17, 3, (uint16_t[]){1, 2},
+                         (enum agx3_alu_hint[]){D, C}, false, 0, out, &len));
+   assert(!agx3_alu_neg16(C17, 256, 2, D, false, 0, out, &len));
+   assert(!agx3_alu_neg16(C17, 2, 256, D, false, 0, out, &len));
+   assert(!agx3_alu_neg16(C17, 2, 2, D, false, 1u << 8, out, &len));
+   assert(!agx3_alu_sub16(C17, 3, (uint16_t[]){256, 2},
+                          (enum agx3_alu_hint[]){D, C}, false, 0,
+                          out, &len));
+   assert(!agx3_alu_neg16(AGX_ISA_ENCODING_AGX3D, 2, 2, D, false, 0,
                           out, &len));
 }
 

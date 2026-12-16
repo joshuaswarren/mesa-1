@@ -16574,7 +16574,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          /* NIR's narrow isub is iadd(a, -b), and ineg is iadd(#0, -a). Apple
           * emits both as the scalar-half isub, the negation with an
           * immediate-zero minuend, so neither needs a widened temporary. */
-         if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_IADD &&
+         if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+             I->op == AGX_OPCODE_IADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
              I->shift == 0 && I->dest[0].size == AGX_SIZE_16 &&
              agx3_src_is_register(I->src[1]) &&
@@ -16596,7 +16597,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                AGX3_REFUSE(I);
 
             uint16_t w = wait;
-            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index,
+            if (enc == AGX_ISA_ENCODING_AGX3B &&
+                !agx3_retire_extra_waits(emission, enc, sl, res, instr_index,
                                          I, &w))
                AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
