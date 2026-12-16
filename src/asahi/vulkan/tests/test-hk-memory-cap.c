@@ -80,7 +80,7 @@ main(void)
    /* Low MemAvailable: the system-derived budget wins under the cap. */
    fake_available = UINT64_C(1) << 30;
    uint64_t system_budget =
-      round_mib(MIN2(cap, (uint64_t)(fake_available * 0.9f * 0.5f)));
+      round_mib(MIN2(cap, (uint64_t)(fake_available * 0.9f)));
    assert(heap_budget(pdev) == system_budget);
    assert(system_budget < round_mib((uint64_t)(cap * 0.9f)));
 
