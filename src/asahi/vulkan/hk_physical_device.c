@@ -2075,12 +2075,6 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
           pdev->dev.params.client_memory_limit <= total_ram_B) {
          pdev->sysmem = pdev->dev.params.client_memory_limit;
          pdev->sysmem_kernel = true;
-         /* Resolve the heap percent the way the heuristic path leaves it,
-          * so the budget's system-derived term stays meaningful under the
-          * kernel cap. */
-         os_gpu_heap_size_calculate(total_ram_B,
-                                    instance->drirc.misc.heap_memory_percent,
-                                    &instance->drirc.misc.heap_memory_percent);
       }
    }
 
@@ -2310,13 +2304,12 @@ hk_GetPhysicalDeviceMemoryProperties2(
                if (pdev->sysmem_kernel) {
                   /* The kernel cap is a ceiling on committed bytes, not the
                    * free memory vkAllocateMemory may use; do not advertise
-                   * more than the system-derived budget. */
+                   * more than the system-derived budget. And under the cap
+                   * the heap is the cap itself, not a share of RAM, so the
+                   * system-derived term takes the 90% headroom unscaled. */
                   budget = MIN2(budget,
                                 vk_physical_device_heap_budget_from_system(
-                                   &pdev->vk,
-                                   percent *
-                                      instance->drirc.misc.heap_memory_percent,
-                                   heap->size, used));
+                                   &pdev->vk, percent, heap->size, used));
                }
             } else {
                /* Scale the budget the same way the heap was scaled. */

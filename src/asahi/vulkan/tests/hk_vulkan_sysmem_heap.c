@@ -11,6 +11,7 @@
  * usage: hk-vulkan-sysmem-heap expect <bytes>
  *        hk-vulkan-sysmem-heap expect-heuristic
  */
+#undef NDEBUG /* keep the checks alive in release builds, like the other tests here */
 #include <assert.h>
 #include <inttypes.h>
 #include <stdbool.h>
