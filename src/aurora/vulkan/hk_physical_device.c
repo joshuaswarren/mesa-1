@@ -2969,6 +2969,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = sysmem_heap_idx,
       };
+      /* The cached type is non-HOST_VISIBLE and HOST_TRANSFER images
+       * exclude it, so memory requirements are not identical across the
+       * advertised types (same rule as device_local_only_memory_type). */
+      pdev->vk.properties.identicalMemoryTypeRequirements = false;
    }
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
