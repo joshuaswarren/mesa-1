@@ -10,8 +10,9 @@
 #include <errno.h>
 
 #include "agx_bo.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "agx_va_runtime_hole.h"
 #include "hk_device.h"
 #include "hk_queue.h"
@@ -141,7 +142,7 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
 {
    /* G17P and M5 lower storage buffers through this word (hk_ssbo_addr_has_map).
     * Elsewhere it is the address format's byte offset and must stay zero. */
-   if (!agx_chip_g17p_or_m5(dev->dev.chip) ||
+   if (!agx_sparse_map_scheme(&dev->dev) ||
        !hk_sparse_map_may_contain(dev, address))
       return 0;
 
@@ -524,7 +525,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
        * safe unbound accesses.
        */
       const bool binding_only =
-         agx_chip_g17p_or_m5(dev->dev.chip) &&
+         agx_sparse_map_scheme(&dev->dev) &&
          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
       if (!binding_only) {
@@ -554,8 +555,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                               : VK_ERROR_UNKNOWN;
       }
 
-      if (agx_chip_native_or_m5(dev->dev.chip) &&
-          agx_chip_has_cap(dev->dev.chip, AGX_CAP_SPARSE_BINDING) &&
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
           (buffer->vk.create_flags &
            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
          const uint64_t entries = DIV_ROUND_UP(vma_size_B, AIL_PAGESIZE);
@@ -711,7 +711,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
-   if (hk_chip_lazy_sparse_bda(dev->dev.chip) &&
+   if (hk_device_lazy_sparse_bda(&dev->dev) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       if (!p_atomic_read(&pdev->sparse_bda_residency) &&
@@ -1017,13 +1017,16 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          size_t size = align64(buffer->vk.size, 16384);
 
          /* Lower mapping: read-write, plus the cached-leaf flag when the
-          * memory's BO carries it (the pure DEVICE_LOCAL weights type). */
+          * memory's BO carries it (drm/aurora GPU-cached BOs or the pure
+          * DEVICE_LOCAL weights type on drm/asahi). */
+         const uint32_t cache_flags =
+            agx_aurora_bind_cache_flags(&dev->dev, mem->bo) |
+            ((mem->bo->flags & AGX_BO_CACHED) ? DRM_ASAHI_BIND_CACHED : 0);
+
          int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
                                size, pBindInfos[i].memoryOffset,
                                DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
-                                  ((mem->bo->flags & AGX_BO_CACHED)
-                                      ? DRM_ASAHI_BIND_CACHED
-                                      : 0));
+                                  cache_flags);
          if (ret)
             return VK_ERROR_UNKNOWN;
 
@@ -1032,10 +1035,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
             agx_bo_bind(&dev->dev, mem->bo,
                         buffer->vk.device_address + dev->dev.sparse_ro_offset,
                         size, pBindInfos[i].memoryOffset,
-                        DRM_ASAHI_BIND_READ |
-                           ((mem->bo->flags & AGX_BO_CACHED)
-                               ? DRM_ASAHI_BIND_CACHED
-                               : 0));
+                        DRM_ASAHI_BIND_READ | cache_flags);
          if (ret)
             return VK_ERROR_UNKNOWN;
       } else {
@@ -1043,6 +1043,9 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          assert(buffer->vk.device_address == 0);
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
+         buffer->gpu_cached =
+            dev->dev.aurora_v2 != NULL && mem->bo != NULL &&
+            agx_aurora_cache_mapping(dev->dev.aurora_v2, mem->bo->flags);
          if (!(mem->bo->flags &
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
             buffer->storage_backing_handle = mem->bo->handle;
@@ -1088,7 +1091,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                   if (mem->vk.alloc_flags &
                       VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) {
                      buffer->odd_u16_tail_zero = true;
-                  } else {
+                  } else if (!(mem->bo->flags & AGX_BO_GPU_CACHED)) {
                      uint8_t *map = hk_device_memory_copy_map(mem);
                      if (map) {
                         uint16_t zero = 0;

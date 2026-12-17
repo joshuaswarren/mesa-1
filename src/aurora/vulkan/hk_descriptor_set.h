@@ -59,8 +59,13 @@ struct hk_sampled_image_descriptor_sw {
     * For kind 3, bit 2 selects 16 rather than 8 bits, and bits 3..6 mark
     * swizzled output channels to rescale (constant zero/one stay unchanged).
     * Bit 7 selects packed 10:10:10:2; bits 8..11 mark its swizzled 2-bit
-    * channels. */
+    * channels. Bits 12..13 carry the emulated sampler reduction mode for
+    * Gen4/Gen4_HAL200 (0 = weighted average, 1 = min, 2 = max). */
    uint16_t scaled_conversion;
+#define HK_SAMPLER_REDUCTION_MODE_SHIFT 12
+#define HK_SAMPLER_REDUCTION_MODE_MASK  (3u << HK_SAMPLER_REDUCTION_MODE_SHIFT)
+#define HK_SAMPLER_REDUCTION_MODE_MIN   (1u << HK_SAMPLER_REDUCTION_MODE_SHIFT)
+#define HK_SAMPLER_REDUCTION_MODE_MAX   (2u << HK_SAMPLER_REDUCTION_MODE_SHIFT)
    /* TODO: This should probably be a heap! */
    uint32_t border[4];
    /* Native G17P global texture index; the descriptor's size is unchanged. */
@@ -107,6 +112,18 @@ struct hk_buffer_address {
     */
    uint32_t sparse_map_page;
 };
+
+struct hk_storage_buffer_address {
+   struct hk_buffer_address base;
+   uint64_t size64;
+   uint64_t _pad;
+};
+static_assert(sizeof(struct hk_storage_buffer_address) == 32,
+              "32-byte storage buffer descriptor");
+static_assert(offsetof(struct hk_storage_buffer_address, base) == 0,
+              "32-bit paths load hk_buffer_address at offset 0");
+static_assert(offsetof(struct hk_storage_buffer_address, size64) == 16,
+              "64-bit indexing loads size64 at offset 16");
 
 struct hk_descriptor_pool {
    struct vk_object_base base;
@@ -169,15 +186,19 @@ struct hk_descriptor_set {
    /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
    bool cpu_cached;
 
-   /* Exact-image bloom filter for vertex-visible image descriptors written
-    * into this set (monotonic OR of hk_sync_image_bloom(plane->addr)).
+   /* Exact-image bloom filters for vertex-visible and graphics-visible image
+    * descriptors written into this set (monotonic OR of
+    * hk_sync_image_bloom(plane->addr)).
     * vs_img_alias_state atomically packs (used, image_va_alias_gen) using
     * HK_VS_IMG_ALIAS_NONE / (gen + 1) / HK_VS_IMG_ALIAS_UNSAFE.
-    * vs_img_unsafe is set if any such descriptor is a texel buffer or an
-    * image that may alias, is linear/external/sparse, or uses swapchain memory. */
+    * The *_unsafe flag is set if any such descriptor is a texel buffer or an
+    * image that may alias, is linear/external/sparse, or uses swapchain
+    * memory; graphics-visible ALIAS_BIT images always set gfx_img_unsafe. */
    uint64_t vs_img_bloom;
+   uint64_t gfx_img_bloom;
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
+   bool gfx_img_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
@@ -186,6 +207,8 @@ struct hk_descriptor_set {
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
+
+   uint64_t *dynamic_buffer_sizes;
 
    struct hk_buffer_address dynamic_buffers[];
 };
@@ -220,8 +243,10 @@ struct hk_push_descriptor_set {
    /* True whenever push_set->data or layout size changed since last upload. */
    bool data_dirty;
    uint64_t vs_img_bloom;
+   uint64_t gfx_img_bloom;
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
+   bool gfx_img_unsafe;
    bool has_alias_fd;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };

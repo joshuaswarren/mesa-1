@@ -242,6 +242,68 @@ TEST_F(Optimizer, G17PPreservesNarrowingAfterAdd)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+/* A toward-zero narrowing (f2f16_rtz) stays its own instruction: an f16
+ * destination on FADD, FMUL or FFMA rounds to nearest even. */
+TEST_F(Optimizer, TowardZeroNarrowingStaysOutOfItsProducer)
+{
+   for (int enc : {-1, (int)AGX_ISA_ENCODING_AGX3B,
+                   (int)AGX_ISA_ENCODING_AGX3C}) {
+      for (bool mul : {false, true}) {
+         SCOPED_TRACE(enc);
+         SCOPED_TRACE(mul);
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         struct agx_shader_key key = {};
+         key.dev.encoding = (enum agx_isa_encoding)enc;
+         for (agx_builder *b : {actual, expected}) {
+            if (enc >= 0)
+               b->shader->key = &key;
+            agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+            if (mul)
+               agx_fmul_to(b, wide, wx, wy);
+            else
+               agx_fadd_to(b, wide, wx, wy);
+            agx_index narrowed = agx_temp(b->shader, AGX_SIZE_16);
+            agx_fmov_to(b, narrowed, wide)->round_toward_zero = true;
+            agx_unit_test(b, narrowed);
+         }
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
+/* The toward-zero narrowing has one form: a plain f32 register source. A
+ * plain copy folds into it; a modifier or a widening stays a separate move. */
+TEST_F(Optimizer, TowardZeroNarrowingTakesOnlyAPlainF32Source)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index source = mode == 1 ? agx_neg(wx)
+                          : mode == 2 ? agx_abs(wx)
+                          : mode == 3 ? hx
+                                      : wx;
+         agx_index narrowed = agx_temp(b->shader, AGX_SIZE_16);
+         if (b == expected && mode == 0) {
+            agx_fmov_to(b, narrowed, wx)->round_toward_zero = true;
+         } else {
+            agx_index copy = agx_temp(b->shader, AGX_SIZE_32);
+            agx_fmov_to(b, copy, source);
+            agx_fmov_to(b, narrowed, copy)->round_toward_zero = true;
+         }
+         agx_unit_test(b, narrowed);
+      }
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 TEST_F(Optimizer, G17PPreservesZeroExtensionsBeforeExtract)
 {
    agx_builder *actual = agx_test_builder(mem_ctx);
@@ -1006,9 +1068,8 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
    }
 
    /* 2. FFMA followed by saturate where src[2] is a minifloat constant
-    *    (1.0f): backward folds saturate before forward inlines immediates, so
-    *    src[2] must stay in its register rather than being inlined into a
-    *    saturated AGX3B FFMA. */
+    *    (1.0f): AGX3B encodes saturated immediate-addend FMA natively on
+    *    f32fma.ep4/5, so both saturate and the minifloat addend fold in. */
    {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1026,12 +1087,11 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
       agx_optimize_and_dce(b->shader);
 
       EXPECT_TRUE(I->saturate);
-      EXPECT_NE(I->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 
-   /* 3. Pre-existing immediate src[2] on FFMA must refuse backward saturate
-    *    folding rather than creating an unencodable saturated immediate-addend
-    *    FFMA. */
+   /* 3. Pre-existing immediate src[2] on 32-bit FFMA folds saturate cleanly on
+    *    AGX3B. */
    {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1047,7 +1107,7 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
 
       agx_optimize_and_dce(b->shader);
 
-      EXPECT_FALSE(I->saturate);
+      EXPECT_TRUE(I->saturate);
       EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 
@@ -1080,8 +1140,8 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
  * uniform, modifier, and mixed-width forms. */
 TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 {
-   /* 1. FMUL(r, mov_imm(0.5f)) followed by saturate folds saturate and keeps
-    *    the constant in a register (must not inline immediate into FMUL.sat). */
+   /* 1. FMUL(r, mov_imm(0.5f)) followed by saturate folds both saturate and
+    *    the minifloat immediate on AGX3B (encoded natively via f32mul.ep2). */
    {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1100,10 +1160,10 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 
       EXPECT_TRUE(I->saturate);
       EXPECT_NE(I->src[0].type, AGX_INDEX_IMMEDIATE);
-      EXPECT_NE(I->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
    }
 
-   /* 2. Pre-existing immediate on FMUL refuses backward saturate fold. */
+   /* 2. Pre-existing immediate on 32-bit FMUL folds saturate cleanly on AGX3B. */
    for (unsigned imm_slot = 0; imm_slot < 2; ++imm_slot) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1121,7 +1181,7 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 
       agx_optimize_and_dce(b->shader);
 
-      EXPECT_FALSE(I->saturate) << "imm_slot=" << imm_slot;
+      EXPECT_TRUE(I->saturate) << "imm_slot=" << imm_slot;
       EXPECT_EQ(I->src[imm_slot].type, AGX_INDEX_IMMEDIATE);
    }
 
@@ -1151,8 +1211,9 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
       EXPECT_EQ(I->saturate, !combined) << "combined=" << combined;
    }
 
-   /* 4. agx_materialize_agx3_alu_constants materializes any immediate operand
-    *    that reaches a saturated AGX3B FMUL (both slots, preserving abs/neg). */
+   /* 4. agx_materialize_agx3_alu_constants keeps minifloat immediate operands
+    *    on saturated AGX3B FMUL without emitting MOV_IMM, folding any abs/neg
+    *    directly into the minifloat sign bit. */
    for (unsigned imm_slot = 0; imm_slot < 2; ++imm_slot) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1173,19 +1234,16 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 
       agx_materialize_agx3_alu_constants(b->shader);
 
-      EXPECT_EQ(I->src[imm_slot].type, AGX_INDEX_NORMAL) << "slot=" << imm_slot;
-      EXPECT_EQ(I->src[imm_slot].size, AGX_SIZE_32) << "slot=" << imm_slot;
+      EXPECT_EQ(I->src[imm_slot].type, AGX_INDEX_IMMEDIATE) << "slot=" << imm_slot;
       EXPECT_FALSE(I->src[imm_slot].abs) << "slot=" << imm_slot;
       EXPECT_FALSE(I->src[imm_slot].neg) << "slot=" << imm_slot;
-      bool found_expected_imm = false;
-      const uint32_t expected_bits = fui(imm_slot == 0 ? -0.5f : 0.5f);
-      agx_foreach_instr_global(b->shader, J) {
-         if (J->op == AGX_OPCODE_MOV_IMM &&
-             J->dest[0].value == I->src[imm_slot].value &&
-             J->imm == expected_bits)
-            found_expected_imm = true;
-      }
-      EXPECT_TRUE(found_expected_imm) << "slot=" << imm_slot;
+      EXPECT_EQ(I->src[imm_slot].value,
+                agx_immediate_f(imm_slot == 0 ? -0.5f : 0.5f).value)
+         << "slot=" << imm_slot;
+      unsigned mov_imms = 0;
+      agx_foreach_instr_global(b->shader, J)
+         mov_imms += J->op == AGX_OPCODE_MOV_IMM;
+      EXPECT_EQ(mov_imms, 0u) << "slot=" << imm_slot;
    }
 
    /* 5. agx_lower_uniform_sources handles saturated FMUL with u16, neg(u32),
@@ -4357,4 +4415,89 @@ TEST_F(Optimizer, FoldsIdenticalArmIcmpselAndConstMovImmPredicate)
 
    agx_optimize_and_dce(actual->shader);
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)
+{
+   struct Target {
+      const char *name;
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } targets[] = {
+      {"agx3b", AGX_ISA_ENCODING_AGX3B, false},
+      {"g17g", AGX_ISA_ENCODING_AGX3C, false},
+      {"g18g", AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const Target &t : targets) {
+      SCOPED_TRACE(t.name);
+      struct agx_shader_key key = {};
+      key.dev.encoding = t.enc;
+      key.dev.emit_agx3d = t.emit_agx3d;
+
+      /* 1. Modified half source (from f16 or widened f32) must not fold into
+       * SRSQRT because agx3_alu_sqrt_step_half only encodes plain halves. */
+      for (unsigned mod = 1; mod <= 3; ++mod) {
+         for (bool widen : {false, true}) {
+            agx_builder *b = agx_test_builder(mem_ctx);
+            b->shader->key = &key;
+            agx_index h = agx_preload(b, hx);
+            agx_index mod_h = h;
+            mod_h.abs = (mod & 1) != 0;
+            mod_h.neg = (mod & 2) != 0;
+            agx_index tmp = agx_temp(b->shader, widen ? AGX_SIZE_32 : AGX_SIZE_16);
+            agx_fmov_to(b, tmp, mod_h);
+            agx_index step = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *srsqrt = agx_srsqrt_to(b, step, tmp);
+            agx_unit_test(b, step);
+
+            agx_optimize_and_dce(b->shader);
+            EXPECT_FALSE(srsqrt->src[0].size == AGX_SIZE_16 &&
+                         (srsqrt->src[0].abs || srsqrt->src[0].neg));
+         }
+      }
+
+      /* 2. Minifloat immediate must not inline into AGX3 unary float ops. */
+      const enum agx_opcode unary_ops[] = {
+         AGX_OPCODE_SRSQRT, AGX_OPCODE_RSQRT, AGX_OPCODE_RCP,
+         AGX_OPCODE_LOG2,   AGX_OPCODE_EXP2,
+      };
+      for (enum agx_opcode op : unary_ops) {
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+         agx_index c = agx_mov_imm(b, 32, fui(2.0f));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_alloc_instr(b, op, 1, 1);
+         I->dest[0] = out;
+         I->src[0] = c;
+         agx_builder_insert(&b->cursor, I);
+         agx_unit_test(b, out);
+
+         agx_optimize_and_dce(b->shader);
+         EXPECT_NE(I->src[0].type, AGX_INDEX_IMMEDIATE);
+      }
+
+      /* 3. Saturate and f32->f16 narrowing must not fold into SRSQRT. */
+      for (bool sat : {false, true}) {
+         for (bool narrow : {false, true}) {
+            if (!sat && !narrow)
+               continue;
+            for (bool half_src : {false, true}) {
+               agx_builder *b = agx_test_builder(mem_ctx);
+               b->shader->key = &key;
+               agx_index s = agx_preload(b, half_src ? hx : wx);
+               agx_index step = agx_temp(b->shader, AGX_SIZE_32);
+               agx_instr *srsqrt = agx_srsqrt_to(b, step, s);
+               agx_index out =
+                  agx_temp(b->shader, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+               agx_fmov_to(b, out, step)->saturate = sat;
+               agx_unit_test(b, out);
+
+               agx_optimize_and_dce(b->shader);
+               EXPECT_FALSE(srsqrt->saturate);
+               EXPECT_EQ(srsqrt->dest[0].size, AGX_SIZE_32);
+            }
+         }
+      }
+   }
 }

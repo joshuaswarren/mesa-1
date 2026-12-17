@@ -7,6 +7,7 @@
 #include "../hk_cmd_draw.c"
 #include "hk_instance.h"
 #include "vk_alloc.h"
+#include "util/blob.h"
 
 #define CHECK(x) do { if (!(x)) { \
    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); \
@@ -183,6 +184,24 @@ check_draw(struct hk_cmd_buffer *cmd, enum kill_mode mode)
    hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
 }
 
+static void
+compile_vs_prolog(struct hk_device *dev, const struct agx_vs_prolog_key *key,
+                  struct agx_shader_part *part)
+{
+   nir_builder b = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
+   if (hk_chip_raw_vbo_fetch(dev->dev.chip))
+      agx_nir_vs_prolog_raw(&b, key);
+   else
+      agx_nir_vs_prolog(&b, key);
+   struct agx_shader_key backend = {
+      .dev = agx_gather_device_key(&dev->dev),
+      .secondary = true,
+      .no_stop = true,
+   };
+   CHECK(agx_compile_shader_nir(b.shader, &backend, part));
+   ralloc_free(b.shader);
+}
+
 /* Compare the ID-only program to the former key with an input mask. */
 static void
 check_vs_prolog_binary(struct hk_device *dev, struct agx_vs_prolog_key key)
@@ -193,18 +212,7 @@ check_vs_prolog_binary(struct hk_device *dev, struct agx_vs_prolog_key key)
          key.uniform_base = AGX_ABI_G17P_TEXTURE_POINTER_HALFS;
          BITSET_SET_RANGE(key.component_mask, 0, 31);
       }
-      nir_builder b = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
-      if (hk_chip_raw_vbo_fetch(dev->dev.chip))
-         agx_nir_vs_prolog_raw(&b, &key);
-      else
-         agx_nir_vs_prolog(&b, &key);
-      struct agx_shader_key backend = {
-         .dev = agx_gather_device_key(&dev->dev),
-         .secondary = true,
-         .no_stop = true,
-      };
-      CHECK(agx_compile_shader_nir(b.shader, &backend, &parts[i]));
-      ralloc_free(b.shader);
+      compile_vs_prolog(dev, &key, &parts[i]);
    }
    CHECK(parts[0].info.binary_size == parts[1].info.binary_size);
    CHECK(memcmp(parts[0].binary, parts[1].binary, parts[0].info.binary_size) == 0);
@@ -241,9 +249,10 @@ check_vs_prolog_mask(struct hk_device *dev)
       vs.info.vs.use_prolog = cases[i].fetch;
       struct hk_fast_link_key_vs key;
       hk_vs_link_key_build(
-         dev, &vs, cases[i].hw, cases[i].prim, false, AGX_INDEX_SIZE_U32,
+         dev, &vs, cases[i].hw, cases[i].prim, true, false, AGX_INDEX_SIZE_U32,
          false, &vi, strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      CHECK(!key.prolog.flatshade_first);
       if (cases[i].expect_mask) {
          CHECK(key.prolog.uniform_base == AGX_ABI_G17P_TEXTURE_POINTER_HALFS);
          CHECK(BITSET_EQUAL(key.prolog.component_mask,
@@ -253,6 +262,216 @@ check_vs_prolog_mask(struct hk_device *dev)
          CHECK(BITSET_IS_EMPTY(key.prolog.component_mask));
          check_vs_prolog_binary(dev, key.prolog);
       }
+   }
+
+   /* Non-robust Vulkan vertex inputs populate binding/offset metadata for raw
+    * VBO coalescing only when the binding base is guaranteed 4-byte aligned. */
+   {
+      struct vk_vertex_input_state vi3 = {
+         .bindings_valid = 1,
+         .attributes_valid = 0x7,
+         .bindings[0] = {.stride = 20, .divisor = 1},
+         .attributes[0] = {.binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+         .attributes[1] = {.binding = 0, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 12},
+         .attributes[2] = {.binding = 0, .format = VK_FORMAT_R16G16_UINT, .offset = 16},
+      };
+      const uint16_t s20[MESA_VK_MAX_VERTEX_BINDINGS] = {20};
+      struct hk_shader vs3 = vs;
+      vs3.info.vs.use_prolog = true;
+      vs3.info.vs.attribs_read = 0x7;
+
+      struct hk_fast_link_key_vs key;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_binding);
+         CHECK(key.prolog.attribs[slot].binding == 0);
+         CHECK(key.prolog.attribs[slot].has_offset);
+      }
+      CHECK(key.prolog.attribs[0].offset == 0);
+      CHECK(key.prolog.attribs[1].offset == 12);
+      CHECK(key.prolog.attribs[2].offset == 16);
+
+      /* Robust vertex inputs must disable coalescing. */
+      dev->vk.enabled_features.robustBufferAccess = true;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      dev->vk.enabled_features.robustBufferAccess = false;
+      for (unsigned slot = 0; slot < 3; ++slot)
+         CHECK(!key.prolog.attribs[slot].has_offset);
+
+      /* legacyVertexAttributes must disable coalescing even on 32-bit bindings. */
+      dev->vk.enabled_features.legacyVertexAttributes = true;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      dev->vk.enabled_features.legacyVertexAttributes = false;
+      for (unsigned slot = 0; slot < 3; ++slot)
+         CHECK(!key.prolog.attribs[slot].has_offset);
+
+      /* 16-bit-only binding cannot assume 4-byte base alignment under Vulkan spec. */
+      struct vk_vertex_input_state vi16 = {
+         .bindings_valid = 1,
+         .attributes_valid = 0x3,
+         .bindings[0] = {.stride = 8, .divisor = 1},
+         .attributes[0] = {.binding = 0, .format = VK_FORMAT_R16G16_SFLOAT, .offset = 0},
+         .attributes[1] = {.binding = 0, .format = VK_FORMAT_R16G16_SFLOAT, .offset = 4},
+      };
+      const uint16_t s8[MESA_VK_MAX_VERTEX_BINDINGS] = {8};
+      vs3.info.vs.attribs_read = 0x3;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi16, s8, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      CHECK(!key.prolog.attribs[0].has_offset);
+      CHECK(!key.prolog.attribs[1].has_offset);
+   }
+
+   /* A prolog remapping a triangle strip with adjacency orders odd triangles
+    * by the provoking mode (poly_map_adj_vertex()), so its key and program
+    * follow the mode; other topologies keep one key for both modes (above).
+    */
+   if (hk_vs_link_key_uses_topology(dev)) {
+      vs.info.vs.use_prolog = false;
+      struct agx_shader_part parts[2] = {0};
+      for (unsigned first = 0; first < 2; ++first) {
+         struct hk_fast_link_key_vs key;
+         hk_vs_link_key_build(
+            dev, &vs, true, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY, first, false,
+            AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+         CHECK(key.prolog.adjacency == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+         CHECK(key.prolog.flatshade_first == first);
+         compile_vs_prolog(dev, &key.prolog, &parts[first]);
+      }
+      CHECK(parts[0].info.binary_size != parts[1].info.binary_size ||
+            memcmp(parts[0].binary, parts[1].binary,
+                   parts[0].info.binary_size) != 0);
+      free(parts[0].binary);
+      free(parts[1].binary);
+   }
+}
+
+/* A fixed raster sample count has a different key field on HAL300. Dynamic
+ * depth writes should still allow the single-sample discard specialization,
+ * including on cache hits. */
+enum depth_case {
+   FIXED_1X,
+   DYNAMIC_A2C,
+   DYNAMIC_SAMPLES,
+   FIXED_4X,
+   FEEDBACK,
+   EARLY,
+   FORCE_SAMPLE,
+};
+
+static void
+check_depth_only_variant(struct hk_device *dev, struct hk_cmd_buffer *cmd,
+                         enum depth_case mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "depth only");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = mode == EARLY;
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+   b.shader->info.io_lowered = true;
+   hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   const struct vk_multisample_state ms = {
+      .rasterization_samples = mode == FIXED_4X ? 4 : 1,
+      .sample_mask = mode == FIXED_4X ? 15 : 1,
+      .sample_shading_enable = mode == FORCE_SAMPLE,
+   };
+   const struct vk_depth_stencil_state ds = {
+      .depth = {.test_enable = true, .compare_op = VK_COMPARE_OP_LESS},
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE);
+   if (mode == DYNAMIC_A2C)
+      BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+   if (mode == DYNAMIC_SAMPLES)
+      BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+   if (mode == FEEDBACK)
+      state.pipeline_flags |=
+         VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *fs = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &fs) == VK_SUCCESS);
+
+   struct blob blob;
+   blob_init(&blob);
+   CHECK(fs->vk.ops->serialize(&dev->vk, &fs->vk, &blob));
+   CHECK(!blob.out_of_memory);
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   struct vk_shader *cached = NULL;
+   CHECK(hk_device_shader_ops.deserialize(
+            &dev->vk, &reader, hk_shader_binary_version(dev->dev.chip),
+            &dev->vk.alloc, &cached) == VK_SUCCESS);
+   blob_finish(&blob);
+
+   struct hk_api_shader *shaders[] = {
+      fs,
+      container_of(cached, struct hk_api_shader, vk),
+   };
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->ms.rasterization_samples = ms.rasterization_samples;
+   dyn->ds = ds;
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+      struct hk_shader *main =
+         hk_fs_variant(shaders[i], ms.rasterization_samples);
+      CHECK(!!shaders[i]->g17p_sample_variants == (mode == DYNAMIC_SAMPLES));
+      if (mode == FIXED_4X || mode == EARLY || mode == FEEDBACK ||
+          mode == FORCE_SAMPLE) {
+         CHECK(!main->static_tests_variant);
+         hk_api_shader_destroy(&dev->vk, &shaders[i]->vk, &dev->vk.alloc);
+         continue;
+      }
+
+      CHECK(!main->info.fs.static_tests);
+      CHECK(main->static_tests_variant &&
+            main->static_tests_variant->info.fs.static_tests);
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = shaders[i];
+      dyn->ds.depth.write_enable = true;
+      CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+      CHECK(!hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd)));
+      dyn->ds.depth.write_enable = false;
+      CHECK(hk_bound_fs(cmd) == main);
+      CHECK(hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd)));
+      dyn->ds.depth.write_enable = true;
+      CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+
+      if (mode == DYNAMIC_A2C) {
+         dyn->ms.alpha_to_coverage_enable = true;
+         CHECK(hk_bound_fs(cmd) == main);
+         dyn->ms.alpha_to_coverage_enable = false;
+         CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+      }
+
+      if (mode == DYNAMIC_SAMPLES) {
+         CHECK(hk_fs_build_sample_variant(dev, shaders[i], 4) == VK_SUCCESS);
+         dyn->ms.rasterization_samples = 4;
+         CHECK(hk_bound_fs(cmd) == hk_fs_variant(shaders[i], 4));
+         CHECK(!hk_bound_fs(cmd)->static_tests_variant);
+         dyn->ms.rasterization_samples = 1;
+         CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+      }
+
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+      hk_api_shader_destroy(&dev->vk, &shaders[i]->vk, &dev->vk.alloc);
    }
 }
 
@@ -276,14 +495,29 @@ check_chip(enum agx_chip chip, unsigned clusters)
    dev->vk.physical = &pdev->vk;
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
-   check_vs_prolog_mask(dev);
+   cmd->vk.base.device = &dev->vk;
+   if (agx_chip_agx3_path(chip)) {
+      for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
+         check_depth_only_variant(dev, cmd, mode);
+         while (bo_count)
+            free(bos[--bo_count].bo._map);
+      }
+      cmd->vk.dynamic_graphics_state = (struct vk_dynamic_graphics_state){0};
+   }
+
+   if (agx_chip_agx3_path(chip))
+      check_vs_prolog_mask(dev);
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
 
-   cmd->vk.base.device = &dev->vk;
    struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
    cmd->ioto = (struct hk_ioto_arena){
       .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
+   };
+   struct agx_bo *usc = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   cmd->uploader.usc = (struct hk_uploader){
+      .map = usc->_map, .base = usc->va->addr, .capacity = usc->size,
+      .cpu_cached = true,
    };
    struct agx_bo *data = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
    cmd->uploader.main = (struct hk_uploader){
@@ -811,12 +1045,137 @@ check_chip(enum agx_chip chip, unsigned clusters)
    free(instance);
 }
 
+static void
+check_agx2_early_reject(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   agx_bg_eot_init(&dev->bg_eot, &dev->dev);
+
+   const struct vk_multisample_state ms = {
+      .rasterization_samples = 1,
+      .sample_mask = 1,
+   };
+
+   /* 1. Read-only depth test (depth_write = false): must NOT fold static_tests,
+    * and must allow read-only early reject in the prolog. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2 discard readonly depth");
+      b.shader->info.internal = false;
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+      b.shader->info.io_lowered = true;
+      hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      const struct vk_depth_stencil_state ds = {
+         .depth = {
+            .test_enable = true,
+            .write_enable = false,
+            .compare_op = VK_COMPARE_OP_LESS,
+         },
+      };
+      struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct hk_api_shader *fs = NULL;
+      CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &fs) == VK_SUCCESS);
+      struct hk_shader *main = hk_fs_variant(fs, 1);
+      CHECK(main && main->b.info.writes_sample_mask);
+      CHECK(!main->info.fs.static_tests);
+      CHECK(hk_g17p_fs_may_read_only_early_reject(dev, main));
+
+      struct vk_dynamic_graphics_state dyn = {
+         .ms = {.rasterization_samples = 1, .sample_mask = 1},
+         .ds = ds,
+      };
+      struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .depth_attachment = true,
+      };
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 4, false));
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, true));
+      hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
+   }
+
+   /* 2. Depth-writing static pipeline: folds static_tests and disables
+    * read-only early reject. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2 discard depth write");
+      b.shader->info.internal = false;
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+      b.shader->info.io_lowered = true;
+      hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      const struct vk_depth_stencil_state ds = {
+         .depth = {
+            .test_enable = true,
+            .write_enable = true,
+            .compare_op = VK_COMPARE_OP_LESS,
+         },
+      };
+      struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct hk_api_shader *fs = NULL;
+      CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &fs) == VK_SUCCESS);
+      struct hk_shader *main = hk_fs_variant(fs, 1);
+      CHECK(main && main->b.info.writes_sample_mask);
+      CHECK(main->info.fs.static_tests);
+      CHECK(!hk_g17p_fs_may_read_only_early_reject(dev, main));
+      hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
+   }
+
+   agx_bg_eot_cleanup(&dev->bg_eot);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   check_agx2_early_reject(AGX_CHIP_G13G);
+   check_agx2_early_reject(AGX_CHIP_G14G);
+   check_chip(AGX_CHIP_G13G, 1);
+   check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);
    check_chip(AGX_CHIP_G16G, 1);
+   check_chip(AGX_CHIP_G17P, 1);
+   check_chip(AGX_CHIP_G17C, 4);
+   check_chip(AGX_CHIP_G17D, 8);
    check_chip(AGX_CHIP_G17S, 2);
    check_chip(AGX_CHIP_G17G, 1);
    check_chip(AGX_CHIP_G18G, 1);

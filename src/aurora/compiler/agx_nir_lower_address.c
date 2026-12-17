@@ -1130,6 +1130,121 @@ has_nearby_mask(nir_intrinsic_instr *access, nir_scalar x, uint32_t mask)
    return def_has_nearby_mask(access->instr.block, x.def, x, mask, 2);
 }
 
+/* If base is p + (zext(y) << s), a 64-bit add of a zero-extended 32-bit
+ * offset (as an add, or a LEA), return p in *rest, y in *y and s in *s. A
+ * literal shift of y by a constant moves into s.
+ */
+static bool
+peel_zext_term(nir_scalar base, nir_scalar *rest, nir_scalar *y, unsigned *s)
+{
+   base = nir_scalar_chase_movs(base);
+   if (base.def->bit_size != 64 || !nir_scalar_is_alu(base))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(base);
+   bool found = false;
+   if (op == nir_op_ulea_agx) {
+      nir_scalar sh = nir_scalar_chase_alu_src(base, 2);
+      nir_scalar o = strip_zero_shift(nir_scalar_chase_alu_src(base, 1));
+      if (o.def->bit_size == 64 && nir_scalar_is_alu(o) &&
+          nir_scalar_alu_op(o) == nir_op_u2u64)
+         o = nir_scalar_chase_alu_src(o, 0);
+      if (nir_scalar_is_const(sh) && nir_scalar_as_uint(sh) < 32 &&
+          o.def->bit_size == 32) {
+         *rest = nir_scalar_chase_alu_src(base, 0);
+         *y = o;
+         *s = nir_scalar_as_uint(sh);
+         found = true;
+      }
+   } else if (op == nir_op_iadd) {
+      for (unsigned i = 0; i < 2 && !found; ++i) {
+         nir_scalar t = nir_scalar_chase_movs(nir_scalar_chase_alu_src(base, i));
+         unsigned amount = 0;
+         if (nir_scalar_is_alu(t) && nir_scalar_alu_op(t) == nir_op_ishl) {
+            nir_scalar sh = nir_scalar_chase_alu_src(t, 1);
+            if (!nir_scalar_is_const(sh) || (nir_scalar_as_uint(sh) & 63) >= 32)
+               continue;
+            amount = nir_scalar_as_uint(sh) & 63;
+            t = nir_scalar_chase_movs(nir_scalar_chase_alu_src(t, 0));
+         }
+         if (!nir_scalar_is_alu(t) || nir_scalar_alu_op(t) != nir_op_u2u64 ||
+             nir_scalar_chase_alu_src(t, 0).def->bit_size != 32)
+            continue;
+         *rest = nir_scalar_chase_alu_src(base, 1 - i);
+         *y = nir_scalar_chase_alu_src(t, 0);
+         *s = amount;
+         found = true;
+      }
+   }
+   if (!found)
+      return false;
+
+   for (;;) {
+      nir_scalar v = nir_scalar_chase_movs(*y);
+      if (!nir_scalar_is_alu(v) || nir_scalar_alu_op(v) != nir_op_ishl)
+         break;
+      nir_scalar sh = nir_scalar_chase_alu_src(v, 1);
+      if (!nir_scalar_is_const(sh) ||
+          *s + (nir_scalar_as_uint(sh) & 31) >= 32)
+         break;
+      *s += nir_scalar_as_uint(sh) & 31;
+      *y = nir_scalar_chase_alu_src(v, 0);
+   }
+   return true;
+}
+
+/* An address that adds more than one zero-extended 32-bit offset to a
+ * pointer in 64 bits, ((p + (zext(y) << s)) + (zext(x) << k)) -- a pointer
+ * indexed twice, as cooperative matrix rows and columns of a buffer
+ * reference are -- leaves an indexed access only the outer offset, and the
+ * inner add in 64-bit ALU with its carry. Where range analysis bounds the
+ * offsets' sum in bytes below 2^32, their 32-bit sum is exact: index with it
+ * from p. That holds for every input, with no flag or valid access assumed,
+ * so it also holds where offsets are checked in software. A shifted y
+ * (zext(y << c)) counts as y at scale s + c only because the same bound
+ * shows that y << c does not wrap either.
+ */
+static void
+merge_zext_offsets(nir_builder *b, const struct lower_address_options *options,
+                   struct match *match, unsigned format_shift,
+                   bool shift_must_match)
+{
+   while (match->offset.def != NULL && !match->sign_extend) {
+      nir_scalar rest, y;
+      unsigned s;
+      if (!peel_zext_term(match->base, &rest, &y, &s))
+         return;
+
+      nir_scalar x = match->offset;
+      const bool bytes = match->shift == AGX_NIR_MEMORY_INDEX_BYTES;
+      const unsigned k = bytes ? 0 : format_shift + match->shift;
+      const uint64_t max_x =
+         nir_unsigned_upper_bound(options->shader, options->ranges, x);
+      const uint64_t max_y =
+         nir_unsigned_upper_bound(options->shader, options->ranges, y);
+      if ((max_x << k) + (max_y << s) > UINT32_MAX)
+         return;
+
+      const unsigned m = MIN2(k, s);
+      unsigned shift;
+      if (shift_must_match && m != k)
+         return;
+      if (m >= format_shift && !bytes)
+         shift = m - format_shift;
+      else if (m == 0 && (bytes || (options->byte_indices && !shift_must_match)))
+         shift = AGX_NIR_MEMORY_INDEX_BYTES;
+      else
+         return;
+
+      nir_def *xd = nir_channel(b, x.def, x.comp);
+      nir_def *yd = nir_channel(b, y.def, y.comp);
+      match->offset = nir_get_scalar(
+         nir_iadd(b, nir_ishl_imm(b, xd, k - m), nir_ishl_imm(b, yd, s - m)), 0);
+      match->shift = shift;
+      match->base = rest;
+   }
+}
+
 static bool
 pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -1294,6 +1409,69 @@ match_base:
             break;
          }
       }
+
+      /* Algebraic reassociation turns (p + q) + c into (p + c) + q (which
+       * agx_nir_fuse_lea may wrap into ulea_agx/ilea_agx(p + c, idx, s)) when
+       * q/idx does not match a scaled hardware index (such as a masked byte
+       * offset in software BVH traversal or struct array indexing on AGX2).
+       * When c fits in the hardware's inline 16-bit shifted immediate offset,
+       * pull c out of the inner add so CSE merges (p + q) across all fields
+       * of the same object.
+       */
+      if (match.offset.def == NULL && !shift_must_match &&
+          base.def->bit_size == 64 &&
+          (op == nir_op_iadd || op == nir_op_ulea_agx ||
+           op == nir_op_ilea_agx)) {
+         const unsigned n_cand = (op == nir_op_iadd) ? 2 : 1;
+         for (unsigned i = 0; i < n_cand && match.offset.def == NULL; ++i) {
+            nir_scalar inner = nir_scalar_chase_alu_src(base, i);
+            if (!nir_scalar_is_alu(inner) ||
+                nir_scalar_alu_op(inner) != nir_op_iadd)
+               continue;
+
+            for (unsigned j = 0; j < 2; ++j) {
+               nir_scalar const_scalar = nir_scalar_chase_alu_src(inner, j);
+               if (!nir_scalar_is_const(const_scalar))
+                  continue;
+
+               uint64_t raw_scalar = nir_scalar_as_uint(const_scalar);
+               if (raw_scalar == 0)
+                  break;
+
+               uint32_t shift =
+                  MIN2((uint32_t)__builtin_ctzll(raw_scalar), max_shift);
+               uint64_t k = raw_scalar >> shift;
+               if (shift < format_shift || k > UINT16_MAX)
+                  break;
+
+               nir_scalar inner_base = nir_scalar_chase_alu_src(inner, 1 - j);
+               nir_def *base_def =
+                  nir_channel(b, inner_base.def, inner_base.comp);
+               nir_def *sum;
+               if (op == nir_op_iadd) {
+                  nir_scalar other = nir_scalar_chase_alu_src(base, 1 - i);
+                  sum = nir_iadd(b, base_def,
+                                 nir_channel(b, other.def, other.comp));
+               } else {
+                  nir_scalar idx = nir_scalar_chase_alu_src(base, 1);
+                  nir_scalar lea_shift = nir_scalar_chase_alu_src(base, 2);
+                  nir_def *idx_def = nir_channel(b, idx.def, idx.comp);
+                  nir_def *sh_def =
+                     nir_channel(b, lea_shift.def, lea_shift.comp);
+                  sum = (op == nir_op_ulea_agx)
+                           ? nir_ulea_agx(b, base_def, idx_def, sh_def)
+                           : nir_ilea_agx(b, base_def, idx_def, sh_def);
+               }
+               match = (struct match){
+                  .base = nir_get_scalar(sum, 0),
+                  .offset = nir_get_scalar(nir_imm_int(b, k), 0),
+                  .shift = shift - format_shift,
+                  .sign_extend = true,
+               };
+               break;
+            }
+         }
+      }
    }
 
 matched:
@@ -1369,7 +1547,13 @@ matched:
          }
          match.byte_offset = sum;
       }
+   }
 
+   merge_zext_offsets(b, options, &match, format_shift, shift_must_match);
+
+   if (options->byte_offsets && !shift_must_match &&
+       intr->intrinsic != nir_intrinsic_global_atomic &&
+       intr->intrinsic != nir_intrinsic_global_atomic_swap) {
       /* A constant added to the base, as to a pointer before it is indexed
        * ((p + 16) + i): the byte offset adds it after the index in the same
        * 64-bit sum, so the base needs no add of its own.

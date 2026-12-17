@@ -490,6 +490,38 @@ bool agx3_alu_fadd_stage_ex(enum agx_isa_encoding enc, uint16_t staging_dest,
                             uint16_t wait_mask,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+enum agx3_stage_fadd_source {
+   AGX3_STAGE_FADD_REGISTER,
+   AGX3_STAGE_FADD_UNIFORM,
+   AGX3_STAGE_FADD_IMMEDIATE,
+};
+
+struct agx3_stage_fadd_src {
+   enum agx3_stage_fadd_source kind;
+   uint16_t value;
+   bool abs;
+   bool neg;
+   enum agx3_alu_hint hint;
+};
+
+/* Full AGX3B staged f32add into the sampler-staging file (f9=5). Admits
+ * 32-bit registers (0..254 even, optional abs/neg/liveness hint), 9-bit
+ * aligned 32-bit uniforms (0..510 even, unmodified), and 8-bit minifloat
+ * immediates (0..255, unmodified), requiring at least one register operand.
+ * Commutes operands to select the shortest valid encoding. AGX3B only. */
+bool agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
+                              uint8_t staging_slot,
+                              const struct agx3_stage_fadd_src src[2],
+                              uint16_t wait_mask,
+                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+
+bool agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc,
+                                  uint16_t staging_dest, uint8_t staging_slot,
+                                  const struct agx3_stage_fadd_src src[2],
+                                  bool saturate, uint16_t wait_mask,
+                                  uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                  uint8_t *len);
+
 /* Native f32 FMA with a minifloat multiplier and an optionally negated f32
  * register addend. The addend modifier remains fused and rounds only once. */
 bool agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
@@ -922,6 +954,30 @@ bool agx3_alu_htrunc(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                      enum agx3_alu_hint hint, bool dest_cache,
                      uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
                      uint8_t *len);
+
+enum agx3b_unary_float_op {
+   AGX3B_UNARY_ROUNDEVEN, /* f32rint f43=0 */
+   AGX3B_UNARY_TRUNC,     /* f32rint f43=1 */
+   AGX3B_UNARY_CEIL,      /* f32rint f43=2 */
+   AGX3B_UNARY_FLOOR,     /* f32rint f43=3 */
+   AGX3B_UNARY_RCP,       /* f32rcp f43=2 */
+   AGX3B_UNARY_RSQRT,     /* f32rsqrt */
+   AGX3B_UNARY_SQRT_STEP, /* f32sqrtstep */
+   AGX3B_UNARY_LOG2,      /* f32log2 */
+   AGX3B_UNARY_EXP2,      /* f32exp2 */
+   AGX3B_UNARY_SINC,      /* f32sinc */
+};
+
+/* AGX3B single-source unary float ops reading directly from the 9-bit uniform
+ * file (f25=3, f19=0..511; even u0..u510 for f32, u0..u511 for f16). Writes a
+ * GPR in halves 0..191 (even for f32), with f30 abs, f31 neg, f11 dest cache,
+ * and 6-bit wait mask (f35..f40, or f49..f54 on f32rcp). */
+bool agx3b_alu_unary_uniform(enum agx_isa_encoding enc,
+                             enum agx3b_unary_float_op op, uint16_t dest,
+                             uint16_t src_uniform, bool dest_half,
+                             bool src_half, bool src_abs, bool src_neg,
+                             bool dest_cache, uint16_t wait_mask,
+                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
 /* Apple metal32023.850, applegpu_g17p:
  * sqrt(x)        2f015604030092400000

@@ -17,7 +17,9 @@
 #include "util/os_time.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "agx_va_runtime_hole.h"
+#include "agx3c_va.h"
 #include "pool.h"
 #include "agx_scratch.h"
 
@@ -27,13 +29,16 @@ struct mock_state {
    uint32_t next_handle;
    uint32_t freed_handles[64];
    unsigned freed_count;
+   unsigned total_freed;
+   bool ignore_freed_overflow;
    unsigned alloc_calls;
    unsigned bind_calls;
    unsigned bind_batches;
    unsigned last_bind_count;
-   struct drm_asahi_gem_bind_op last_binds[4];
+   struct drm_asahi_gem_bind_op last_binds[128];
    struct drm_asahi_gem_bind_op last_bind;
    bool bind_fail;
+   uint64_t bind_fail_addr;
    bool expect_bo_map_locked;
    bool expect_willneed_unlocked;
    bool madvise_retain;
@@ -93,7 +98,15 @@ mock_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    for (uint32_t i = 0; i < count && i < ARRAY_SIZE(mock.last_binds); ++i)
       mock.last_binds[i] = ops[i];
    mock.last_bind = ops[count - 1];
-   return mock.bind_fail ? -1 : 0;
+   if (mock.bind_fail)
+      return -1;
+   if (mock.bind_fail_addr) {
+      for (uint32_t i = 0; i < count; ++i) {
+         if (ops[i].addr == mock.bind_fail_addr)
+            return -1;
+      }
+   }
+   return 0;
 }
 
 static void
@@ -149,8 +162,12 @@ mock_bo_free(struct agx_device *dev, uint32_t handle)
    if (mock.expect_bo_map_locked)
       simple_mtx_assert_locked(&dev->bo_map_lock);
 
-   assert(mock.freed_count < ARRAY_SIZE(mock.freed_handles));
-   mock.freed_handles[mock.freed_count++] = handle;
+   mock.total_freed++;
+   if (mock.freed_count < ARRAY_SIZE(mock.freed_handles)) {
+      mock.freed_handles[mock.freed_count++] = handle;
+   } else {
+      assert(mock.ignore_freed_overflow);
+   }
 }
 
 static int
@@ -971,6 +988,79 @@ test_extra_user_heap_spill_and_sparse_isolation(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_m5_extra_user_heap_spill_and_sparse_isolation(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_finish(&dev.main_heap);
+
+   struct agx_m5_va_layout layout;
+   assert(agx_m5_va_layout(0x4000, UINT64_C(0x3ffffff8000), 0x20000000,
+                           AGX_M5_SHADER_BASE, &layout));
+   const uint64_t main_start = layout.data_start; /* 0x40_0000_0000 */
+   const uint64_t main_size = UINT64_C(0x2000000000); /* 128 GiB */
+
+   dev.chip = AGX_CHIP_G17D;
+   dev.main_heap_base = main_start;
+   dev.main_heap_size = main_size;
+   dev.sparse_ro_offset = main_size;
+   util_vma_heap_init(&dev.main_heap, main_start, main_size);
+   dev.extra_heap_initialized = agx_extra_user_heap_init(
+      AGX_CHIP_G17D, &dev.extra_heap, layout.driver_end, layout.data_end,
+      main_start, main_size);
+   assert(dev.extra_heap_initialized);
+   dev.extra_heap_size = dev.extra_heap.free_size;
+   assert(dev.extra_heap_size == (UINT64_C(160) << 30));
+
+   /* Allocate 160 x 1 GiB non-sparse VAs (past the 128 GiB main_heap cap):
+    * first 128 fill main_heap, next 32 spill into extra_heap inside
+    * [driver_end, data_start) without touching [driver_start, driver_end) or
+    * [data_start + main_size, data_end). */
+   const uint64_t chunk = (UINT64_C(1) << 30) - dev.guard_size;
+   struct agx_va *vas[160];
+   unsigned in_main = 0, in_extra = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(vas); ++i) {
+      vas[i] = agx_va_alloc(&dev, chunk, AIL_PAGESIZE, 0, 0);
+      assert(vas[i] != NULL);
+      uint64_t compact = 0;
+      assert(agx_m5_vdm_compact(vas[i]->addr, &compact));
+      if (vas[i]->flags & AGX_VA_EXTRA) {
+         assert(vas[i]->addr >= layout.driver_end &&
+                vas[i]->addr + vas[i]->size_B <= layout.data_start);
+         in_extra++;
+      } else {
+         assert(vas[i]->addr >= main_start &&
+                vas[i]->addr + vas[i]->size_B <= main_start + main_size);
+         in_main++;
+      }
+   }
+   assert(in_main == 128 && in_extra == 32);
+
+   /* With main_heap full, sparse-alias allocation must fail instead of spilling
+    * into extra_heap where +sparse_ro_offset would land inside [0x38.., 0x60..). */
+   assert(agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_SPARSE_ALIAS,
+                       0) == NULL);
+
+   agx_va_free(&dev, vas[0], false);
+   vas[0] = NULL;
+   struct agx_va *sparse = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_SPARSE_ALIAS, 0);
+   assert(sparse != NULL);
+   assert(!(sparse->flags & AGX_VA_EXTRA));
+   assert(!agx_addr_is_ro(&dev, sparse->addr));
+   agx_va_free(&dev, sparse, false);
+
+   for (unsigned i = 1; i < ARRAY_SIZE(vas); ++i)
+      agx_va_free(&dev, vas[i], false);
+   assert(dev.main_heap.free_size == main_size);
+   assert(dev.extra_heap.free_size == dev.extra_heap_size);
+
+   util_vma_heap_finish(&dev.extra_heap);
+   dev.extra_heap_initialized = false;
+   finish_mock_device(&dev);
+}
+
 static uint64_t
 scratch_header_core_blocklist(const void *header, unsigned core_id)
 {
@@ -1724,6 +1814,469 @@ test_live_bo_size_counter_lifecycle(void)
    assert(p_atomic_read(&cached_counter.value) == 0);
 }
 
+static void
+test_aurora_v2_bo_free_unbind_single(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = {0};
+   dev.aurora_v2 = &v2;
+   dev.chip = AGX_CHIP_G17P;
+   mock.alloc_va = true;
+   util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
+                      UINT64_C(0x10000000));
+
+   const uint64_t main_init = dev.main_heap.free_size;
+   const uint64_t alias_init = dev.g17p_vdm_alias_heap.free_size;
+
+   /* 1. Plain RW BO free on drm/aurora emits one UNBIND for bo->size and
+    * recycles the VA cleanly. */
+   struct agx_bo *bo =
+      agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "plain");
+   assert(bo && bo->va);
+   const uint64_t va1 = bo->va->addr;
+   const size_t sz1 = bo->size;
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_unreference(&dev, bo);
+   assert(mock.bind_batches == 1);
+   assert(mock.last_bind_count == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == va1);
+   assert(mock.last_binds[0].range == sz1);
+   assert(dev.main_heap.free_size == main_init);
+
+   /* 2. Guard-extended VA unbinds full va->size_B in one op without a second
+    * guard-unbind call from agx_va_free(). */
+   bo = agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "guard");
+   assert(bo && bo->va);
+   bo->va->guard_bound = true;
+   const uint64_t va2 = bo->va->addr;
+   const uint64_t va2_sz = bo->va->size_B;
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_unreference(&dev, bo);
+   assert(mock.bind_batches == 1);
+   assert(mock.last_bind_count == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == va2);
+   assert(mock.last_binds[0].range == va2_sz);
+   assert(dev.main_heap.free_size == main_init);
+
+   /* 3. RW guard + RO shadow (+ RO guard) + g17p_vdm_alias all pack into ONE
+    * single bo_bind batch and recycle both main_heap and g17p_vdm_alias_heap. */
+   bo = agx_bo_create(&dev, 3 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "all3");
+   assert(bo && bo->va);
+   bo->va->guard_bound = true;
+   bo->ro_shadow_bound = true;
+   bo->va->ro_guard_bound = true;
+   bo->g17p_vdm_alias =
+      util_vma_heap_alloc(&dev.g17p_vdm_alias_heap, bo->size, AIL_PAGESIZE);
+   assert(bo->g17p_vdm_alias != 0);
+   const uint64_t va3 = bo->va->addr;
+   const uint64_t va3_sz = bo->va->size_B;
+   const uint64_t alias3 = bo->g17p_vdm_alias;
+   const size_t sz3 = bo->size;
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_unreference(&dev, bo);
+   assert(mock.bind_batches == 1);
+   assert(mock.last_bind_count == 3);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == va3);
+   assert(mock.last_binds[0].range == va3_sz);
+   assert(mock.last_binds[1].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[1].addr == agx_rw_addr_to_ro(&dev, va3));
+   assert(mock.last_binds[1].range == va3_sz);
+   assert(mock.last_binds[2].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[2].addr == alias3);
+   assert(mock.last_binds[2].range == sz3);
+   assert(dev.main_heap.free_size == main_init);
+   assert(dev.g17p_vdm_alias_heap.free_size == alias_init);
+
+   /* 4. RO shadow without ro_guard_bound unbinds bo->size at RO address. */
+   bo = agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "ro");
+   assert(bo && bo->va);
+   bo->ro_shadow_bound = true;
+   const uint64_t va4 = bo->va->addr;
+   const size_t sz4 = bo->size;
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_unreference(&dev, bo);
+   assert(mock.bind_batches == 1);
+   assert(mock.last_bind_count == 2);
+   assert(mock.last_binds[0].addr == va4 && mock.last_binds[0].range == sz4);
+   assert(mock.last_binds[1].addr == agx_rw_addr_to_ro(&dev, va4) &&
+          mock.last_binds[1].range == sz4);
+   assert(dev.main_heap.free_size == main_init);
+
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   finish_mock_device(&dev);
+}
+
+static void
+test_aurora_v2_bo_free_unbind_failure_quarantine(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = {0};
+   dev.aurora_v2 = &v2;
+   dev.chip = AGX_CHIP_G17P;
+   mock.alloc_va = true;
+   mock.ignore_freed_overflow = true;
+   util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
+                      UINT64_C(0x10000000));
+
+   const uint64_t main_init = dev.main_heap.free_size;
+   const uint64_t alias_init = dev.g17p_vdm_alias_heap.free_size;
+
+   /* Single BO with VA + g17p_vdm_alias: unbind failure must quarantine BOTH
+    * GPU VAs while freeing the host struct agx_va. */
+   struct agx_bo *bo =
+      agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "q1");
+   assert(bo && bo->va);
+   bo->g17p_vdm_alias =
+      util_vma_heap_alloc(&dev.g17p_vdm_alias_heap, bo->size, AIL_PAGESIZE);
+   assert(bo->g17p_vdm_alias != 0);
+   const uint64_t va_sz = bo->va->size_B;
+   const size_t bo_sz = bo->size;
+
+   mock.bind_fail = true;
+   agx_bo_unreference(&dev, bo);
+   assert(dev.main_heap.free_size == main_init - va_sz);
+   assert(dev.g17p_vdm_alias_heap.free_size == alias_init - bo_sz);
+
+   /* Verify no host struct agx_va leak across 2048 failed unbinds. */
+   const unsigned iters = 2048;
+   const uint64_t free_before = dev.main_heap.free_size;
+   const struct mallinfo2 mi_before = mallinfo2();
+   for (unsigned i = 0; i < iters; ++i) {
+      mock.next_handle = 0; /* reuse sparse-array slot so bo_map does not grow */
+      struct agx_bo *b =
+         agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "ql");
+      assert(b && b->va);
+      agx_bo_unreference(&dev, b);
+   }
+   const struct mallinfo2 mi_after = mallinfo2();
+   mock.bind_fail = false;
+
+   assert(dev.main_heap.free_size ==
+          free_before - (uint64_t)iters * (AIL_PAGESIZE + dev.guard_size));
+   const size_t leaked = mi_after.uordblks > mi_before.uordblks
+                            ? mi_after.uordblks - mi_before.uordblks
+                            : 0;
+   if (leaked >= 4096) {
+      fprintf(stderr,
+              "FAIL: aurora_v2 failed unbind leaked %zu host bytes over %u iters\n",
+              leaked, iters);
+      util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   finish_mock_device(&dev);
+}
+
+static void
+test_aurora_v2_bo_cache_hot_path_zero_unbinds(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = {0};
+   dev.aurora_v2 = &v2;
+   mock.alloc_va = true;
+
+   const uint64_t main_init = dev.main_heap.free_size;
+   struct agx_bo *bo = agx_bo_create(&dev, 4 * AIL_PAGESIZE, AIL_PAGESIZE, 0, "hot");
+   assert(bo && bo->va);
+   const uint32_t handle = bo->handle;
+   const uint64_t va = bo->va->addr;
+
+   mock.bind_batches = mock.bind_calls = 0;
+   for (unsigned i = 0; i < 16; ++i) {
+      agx_bo_unreference(&dev, bo);
+      assert(mock.bind_batches == 0 && mock.bind_calls == 0);
+      bo = agx_bo_create(&dev, 4 * AIL_PAGESIZE, AIL_PAGESIZE, 0, "hot-reuse");
+      assert(bo && bo->handle == handle && bo->va && bo->va->addr == va);
+      assert(mock.bind_batches == 0 && mock.bind_calls == 0);
+   }
+
+   agx_bo_unreference(&dev, bo);
+   assert(mock.bind_batches == 0 && mock.bind_calls == 0);
+
+   agx_bo_cache_evict_all(&dev);
+   assert(mock.bind_batches == 1 && mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == va);
+   assert(dev.main_heap.free_size == main_init);
+
+   finish_mock_device(&dev);
+}
+
+static void
+test_aurora_v2_bo_free_list_batching_and_fallback(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = {0};
+   dev.aurora_v2 = &v2;
+   dev.chip = AGX_CHIP_G17P;
+   mock.alloc_va = true;
+   mock.ignore_freed_overflow = true;
+   util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
+                      UINT64_C(0x10000000));
+
+   const uint64_t main_init = dev.main_heap.free_size;
+   const uint64_t alias_init = dev.g17p_vdm_alias_heap.free_size;
+
+   /* 1. Multi-BO eviction packs all 10 BOs (plain, guard, RO, alias) into ONE
+    * single bo_bind batch and recycles every VA and alias. */
+   struct agx_bo *bos[10];
+   uint32_t expected_ops = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i) {
+      bos[i] = agx_bo_create(&dev, (i + 1) * AIL_PAGESIZE, AIL_PAGESIZE, 0, "b");
+      assert(bos[i] && bos[i]->va);
+      expected_ops++;
+      if (i % 2 == 0)
+         bos[i]->va->guard_bound = true;
+      if (i % 3 == 0) {
+         bos[i]->ro_shadow_bound = true;
+         bos[i]->va->ro_guard_bound = (i == 0);
+         expected_ops++;
+      }
+      if (i % 4 == 0) {
+         bos[i]->g17p_vdm_alias =
+            util_vma_heap_alloc(&dev.g17p_vdm_alias_heap, bos[i]->size, AIL_PAGESIZE);
+         assert(bos[i]->g17p_vdm_alias != 0);
+         expected_ops++;
+      }
+   }
+   mock.bind_batches = mock.bind_calls = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i)
+      agx_bo_unreference(&dev, bos[i]);
+   assert(mock.bind_batches == 0);
+
+   agx_bo_cache_evict_all(&dev);
+   assert(mock.bind_batches == 1);
+   assert(mock.bind_calls == expected_ops);
+   assert(mock.last_bind_count == expected_ops);
+   for (uint32_t i = 0; i < expected_ops; ++i)
+      assert(mock.last_binds[i].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(dev.main_heap.free_size == main_init);
+   assert(dev.g17p_vdm_alias_heap.free_size == alias_init);
+
+   /* 2. Transient / single-BO batch failure (VM healthy): falls back to per-BO
+    * agx_bo_free(), recycling healthy BOs and quarantining only the bad one. */
+   struct agx_bo *fb[4];
+   uint64_t bad_va = 0, bad_va_sz = 0;
+   size_t bad_alias_sz = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(fb); ++i) {
+      fb[i] = agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, 0, "fb");
+      assert(fb[i] && fb[i]->va);
+      fb[i]->g17p_vdm_alias =
+         util_vma_heap_alloc(&dev.g17p_vdm_alias_heap, fb[i]->size, AIL_PAGESIZE);
+      assert(fb[i]->g17p_vdm_alias != 0);
+      if (i == 2) {
+         bad_va = fb[i]->va->addr;
+         bad_va_sz = fb[i]->va->size_B;
+         bad_alias_sz = fb[i]->size;
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(fb); ++i)
+      agx_bo_unreference(&dev, fb[i]);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   mock.bind_fail_addr = bad_va;
+   agx_bo_cache_evict_all(&dev);
+   mock.bind_fail_addr = 0;
+   /* 1 failed batch + 4 per-BO fallback calls. */
+   assert(mock.bind_batches == 5);
+   assert(dev.main_heap.free_size == main_init - bad_va_sz);
+   assert(dev.g17p_vdm_alias_heap.free_size == alias_init - bad_alias_sz);
+
+   /* 3. Failed VM: after the first batch fails and agx_aurora_v2_vm_failed()
+    * reports a sticky error, quarantine all VAs across multiple chunks (>128
+    * BOs) with ZERO per-BO fallback ioctls and ZERO subsequent chunk ioctls. */
+   struct drm_aurora_vm_status_page status = {
+      .status = DRM_AURORA_VM_STATUS_LOST,
+   };
+   dev.vm_id = 7;
+   v2.vm_status = &status;
+   v2.vm_status_vm_id = 7;
+
+   const unsigned many = 135;
+   const uint64_t free_before_many = dev.main_heap.free_size;
+   struct agx_bo *many_bos[135];
+   for (unsigned i = 0; i < many; ++i) {
+      many_bos[i] = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "vmfail");
+      assert(many_bos[i] && many_bos[i]->va);
+   }
+   for (unsigned i = 0; i < many; ++i)
+      agx_bo_unreference(&dev, many_bos[i]);
+
+   mock.bind_batches = mock.bind_calls = mock.total_freed = 0;
+   mock.bind_fail = true;
+   agx_bo_cache_evict_all(&dev);
+   mock.bind_fail = false;
+
+   assert(mock.bind_batches == 1);
+   assert(mock.total_freed == many);
+   assert(dev.main_heap.free_size ==
+          free_before_many - (uint64_t)many * (AIL_PAGESIZE + dev.guard_size));
+
+   v2.vm_status = NULL;
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   finish_mock_device(&dev);
+}
+
+static void
+test_stock_asahi_bo_free_no_bo_range_unbind(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   assert(!dev.is_virtio && !dev.aurora_v2);
+   dev.chip = AGX_CHIP_G17P;
+   mock.alloc_va = true;
+   util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
+                      UINT64_C(0x10000000));
+
+   const uint64_t main_init = dev.main_heap.free_size;
+   const uint64_t alias_init = dev.g17p_vdm_alias_heap.free_size;
+
+   /* Plain + RO shadow BOs on stock drm/asahi do NOT emit BO-range unbinds on
+    * single free or cache eviction (GEM_CLOSE handles BO unbind). */
+   struct agx_bo *b1 =
+      agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "s1");
+   assert(b1 && b1->va);
+   b1->ro_shadow_bound = true;
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_unreference(&dev, b1);
+   assert(mock.bind_batches == 0 && mock.bind_calls == 0);
+   assert(dev.main_heap.free_size == main_init);
+
+   struct agx_bo *b2 = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "s2");
+   struct agx_bo *b3 = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "s3");
+   assert(b2 && b3);
+   agx_bo_unreference(&dev, b2);
+   agx_bo_unreference(&dev, b3);
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_cache_evict_all(&dev);
+   assert(mock.bind_batches == 0 && mock.bind_calls == 0);
+   assert(dev.main_heap.free_size == main_init);
+
+   /* Stock drm/asahi BO with g17p_vdm_alias still unbinds ONLY the alias. */
+   struct agx_bo *b4 =
+      agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "s4");
+   assert(b4 && b4->va);
+   b4->g17p_vdm_alias =
+      util_vma_heap_alloc(&dev.g17p_vdm_alias_heap, b4->size, AIL_PAGESIZE);
+   assert(b4->g17p_vdm_alias != 0);
+   const uint64_t alias4 = b4->g17p_vdm_alias;
+   const size_t sz4 = b4->size;
+   mock.bind_batches = mock.bind_calls = 0;
+   agx_bo_unreference(&dev, b4);
+   assert(mock.bind_batches == 1 && mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == alias4);
+   assert(mock.last_binds[0].range == sz4);
+   assert(dev.main_heap.free_size == main_init);
+   assert(dev.g17p_vdm_alias_heap.free_size == alias_init);
+
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   finish_mock_device(&dev);
+}
+
+static void
+test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = { .private_cached = true };
+   dev.aurora_v2 = &v2;
+   dev.chip = AGX_CHIP_G17P;
+   dev.sparse_ro_offset = UINT64_C(0x8000000000);
+   mock.alloc_va = true;
+   agx_g17p_vdm_alias_heap_init(&dev.g17p_vdm_alias_heap);
+
+   /* Publishing a GPU-cached BO under trace debug must never CPU-map it. */
+   dev.debug = AGX_DBG_TRACE;
+   struct agx_bo *cached = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "gpu-cached");
+   assert(cached && cached->va);
+   assert(mock.mmap_calls == 0);
+   assert(cached->_map == NULL);
+   dev.debug = 0;
+
+   /* RO shadow bind must propagate AGX_BIND_CACHED for GPU-cached BOs. */
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, cached) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == (DRM_ASAHI_BIND_READ | AGX_BIND_CACHED));
+
+   /* Compact G17P VDM alias must propagate AGX_BIND_CACHED for GPU-cached BOs. */
+   mock.bind_batches = mock.bind_calls = 0;
+   const uint64_t cached_alias = agx_bo_get_g17p_vdm_alias(&dev, cached);
+   assert(cached_alias != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED));
+
+   agx_bo_unreference(&dev, cached);
+
+   /* Uncached private BOs must not set AGX_BIND_CACHED on RO shadow or VDM alias. */
+   struct agx_bo *uncached = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "uncached");
+   assert(uncached && uncached->va);
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, uncached) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_get_g17p_vdm_alias(&dev, uncached) != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+   agx_bo_unreference(&dev, uncached);
+
+   /* Disabling private_cached (AURORA_GPU_CACHED=0) must suppress AGX_BIND_CACHED. */
+   v2.private_cached = false;
+   struct agx_bo *disabled = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "disabled");
+   assert(disabled && disabled->va);
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, disabled) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_get_g17p_vdm_alias(&dev, disabled) != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+   agx_bo_unreference(&dev, disabled);
+
+   /* Stock drm/asahi (aurora_v2 == NULL) must never emit AGX_BIND_CACHED. */
+   dev.aurora_v2 = NULL;
+   struct agx_bo *legacy = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "legacy");
+   assert(legacy && legacy->va);
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, legacy) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_get_g17p_vdm_alias(&dev, legacy) != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+   agx_bo_unreference(&dev, legacy);
+
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   finish_mock_device(&dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1783,12 +2336,19 @@ main(int argc, char **argv)
    test_willneed_runs_outside_bo_cache_lock();
    test_usc_vma_lock_independent_of_main_vma_lock();
    test_extra_user_heap_spill_and_sparse_isolation();
+   test_m5_extra_user_heap_spill_and_sparse_isolation();
    test_va_size_overflow_and_zero();
    test_va_align_and_fixed_guards();
    test_va_uninitialized_heap_and_flags();
    test_va_free_unbind_leak_and_guards();
    test_zero_guard_bind_and_unbind_lifecycle();
    test_live_bo_size_counter_lifecycle();
+   test_aurora_v2_bo_free_unbind_single();
+   test_aurora_v2_bo_free_unbind_failure_quarantine();
+   test_aurora_v2_bo_cache_hot_path_zero_unbinds();
+   test_aurora_v2_bo_free_list_batching_and_fallback();
+   test_stock_asahi_bo_free_no_bo_range_unbind();
+   test_aurora_v2_gpu_cached_alias_binds_and_publish();
 
    printf("agx bo cache: ok\n");
    return 0;

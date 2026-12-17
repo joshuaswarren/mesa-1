@@ -21,9 +21,9 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
-#include "hk_g17p_compression.h"
-#include "hk_g17p_decompress.h"
-#include "hk_g17p_meta_copy_core.h"
+#include "hk_agx3b_compression.h"
+#include "hk_agx3b_decompress.h"
+#include "hk_agx3b_meta_copy_core.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
@@ -56,7 +56,7 @@ hk_meta_copy_block_based(struct vk_command_buffer *vk_cmd,
    struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   return dev->dev.chip != AGX_CHIP_G18G &&
+   return !agx_chip_is_agx3d(dev->dev.chip) &&
           image->image_type != VK_IMAGE_TYPE_1D && image->samples == 1;
 }
 
@@ -448,7 +448,7 @@ hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_g18g(dev->dev.chip) || !target || !address ||
+   if (!agx_chip_uses_indexed_sampler_path(dev->dev.chip) || !target || !address ||
        ((address | size) & 3)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -672,7 +672,7 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
                            uint64_t dst_addr, VkDeviceSize size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   assert(agx_chip_native_or_m5(dev->dev.chip) && src_buffer->sparse_map);
+   assert(agx_chip_agx3bc_path(dev->dev.chip) && src_buffer->sparse_map);
 
    /* Resident writes use the primary VA while nonresident reads must use the
     * zero-page shadow. Read the live map in the copy shader so a sparse bind
@@ -1470,8 +1470,7 @@ get_image_copy_descriptor_set_layout(struct vk_device *device,
           * declaring a texel buffer made image-source copies fetch through a
           * garbage heap index (correct only for a 64-texel-wide image). */
          .descriptorType =
-            container_of(device, struct hk_device, vk)->dev.chip ==
-                     AGX_CHIP_G18G &&
+            agx_chip_is_agx3d(container_of(device, struct hk_device, vk)->dev.chip) &&
                   type != BUF2IMG
                ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
@@ -1549,8 +1548,7 @@ get_image_copy_pipeline(struct vk_device *device, struct vk_meta_device *meta,
        * Meta pipelines are cached per device, so no extra key is needed. */
       .nir = build_image_copy_shader(key,
          !agx_chip_agx3_path(container_of(device, struct hk_device, vk)->dev.chip),
-         container_of(device, struct hk_device, vk)->dev.chip ==
-            AGX_CHIP_G18G),
+         agx_chip_is_agx3d(container_of(device, struct hk_device, vk)->dev.chip)),
    };
    const VkPipelineShaderStageCreateInfo cs_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1811,8 +1809,8 @@ hk_meta_dispatch_to_image(struct vk_command_buffer *cmd,
    push->grid_el[2] = per_layer ? 1 : layers;
 
    if (!block_based &&
-       hk_cmd_buffer_device(container_of(cmd, struct hk_cmd_buffer, vk))
-             ->dev.chip == AGX_CHIP_G18G) {
+       agx_chip_is_agx3d(hk_cmd_buffer_device(
+          container_of(cmd, struct hk_cmd_buffer, vk))->dev.chip)) {
       /* Plain image stores index the destination by global invocation id plus
        * dst_offset_el in the kernel: no tile expansion, just cover the grid. */
       disp->CmdPushConstants(vk_command_buffer_to_handle(cmd), pipeline_layout,
@@ -2310,7 +2308,8 @@ hk_meta_copy_get_image_properties(struct hk_image *img, struct hk_device *dev,
    const bool aspect_views =
       g17p && hk_split_depth_stencil(img->vk.format) &&
       (img->vk.samples == VK_SAMPLE_COUNT_1_BIT ||
-       msaa_depth_stencil_aspect_views || img->planes[0].layout.compressed);
+       msaa_depth_stencil_aspect_views || img->planes[0].layout.compressed ||
+       agx_dev_g15_legacy_zls_compression_restricted(&dev->dev));
    /* Keep the existing multisample render-target formats: G17P's native
     * multisample tile path does not support these integer aliases yet. */
    g17p &= img->vk.samples == VK_SAMPLE_COUNT_1_BIT;
@@ -3247,7 +3246,8 @@ struct hk_g17p_block_upload_key {
    VkFormat view_format;
    uint8_t vec4;
    uint8_t exact_tile;
-   uint16_t pad;
+   uint8_t raw_tile_word;
+   uint8_t pad;
 };
 
 struct hk_g17p_block_upload_push {
@@ -3271,9 +3271,17 @@ static_assert(sizeof(struct hk_g17p_block_upload_push) == 32,
 static void
 hk_g17p_emit_block_upload_store(nir_builder *b, VkFormat view_format,
                                 enum pipe_format isa_format, nir_def *word,
-                                nir_def *coord)
+                                nir_def *coord, bool raw_tile_word)
 {
-   if (view_format == VK_FORMAT_R8G8B8A8_UINT) {
+   if (raw_tile_word) {
+      /* On AGX2, storing one raw 32-bit tile word writes the exact 4 bytes of
+       * either R8G8B8A8_UINT or R32_UINT into the imageblock slot with zero
+       * byte-unpack ALU before the compressed PBE block store. */
+      nir_store_local_pixel_agx(b, word, nir_imm_intN_t(b, 1, 16), coord,
+                                .base = 0, .write_mask = 0x1,
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+                                .explicit_coord = true);
+   } else if (view_format == VK_FORMAT_R8G8B8A8_UINT) {
       /* Unpacking the four bytes of one 32-bit word is folded back into the
        * word's two 16-bit halves by agx_pack_integer_8_word_agx3(), emitting
        * zero conversion ALU before st_tile.i8. */
@@ -3348,7 +3356,8 @@ build_g17p_block_upload_shader(const struct hk_g17p_block_upload_key *key)
       for (unsigned i = 0; i < 4; ++i) {
          nir_def *coord = nir_vec2(b, nir_ior_imm(b, lx0, i), lid16_y);
          hk_g17p_emit_block_upload_store(b, key->view_format, isa_format,
-                                         nir_channel(b, v, i), coord);
+                                         nir_channel(b, v, i), coord,
+                                         key->raw_tile_word);
       }
    } else {
       const unsigned rows = HK_G17P_BLOCK_UPLOAD_ROWS;
@@ -3382,7 +3391,7 @@ build_g17p_block_upload_shader(const struct hk_g17p_block_upload_key *key)
          nir_def *coord =
             nir_vec2(b, lid16_x, nir_iadd_imm(b, lid16_y, r * wg_h));
          hk_g17p_emit_block_upload_store(b, key->view_format, isa_format,
-                                         words[r], coord);
+                                         words[r], coord, key->raw_tile_word);
       }
    }
 
@@ -3588,6 +3597,8 @@ hk_g17p_block_upload(struct hk_cmd_buffer *cmd, struct hk_buffer *buffer,
             .view_format = view_format,
             .vec4 = vec4,
             .exact_tile = exact_tile,
+            .raw_tile_word =
+               agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2,
          };
 
          VkPipeline pipeline;
@@ -5112,7 +5123,8 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       (const struct hk_physical_device *)dev->vk.physical;
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
+   if (!hk_native_pbe_hardware_supported(
+          agx_chip_descriptor_generation(dev->dev.chip)) ||
        buffer->va ||
        size < min_size || ((address | offset | size) & 15) ||
        !address || size > UINT64_MAX - address ||
@@ -5121,20 +5133,21 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 
    /* Match CreateBufferView's ordinary RGBA32_UINT linear PBE. Let the
     * existing codec prove address, stride and dimension representability. */
-   struct AGX_PBE semantic = {
-      AGX_PBE_header,
-      .dimension = AGX_TEXTURE_DIMENSION_2D,
-      .layout = AGX_LAYOUT_LINEAR,
-      .channels = AGX_CHANNELS_R32G32B32A32,
-      .type = AGX_TEXTURE_TYPE_UINT,
-      .swizzle_r = 0, .swizzle_g = 1, .swizzle_b = 2, .swizzle_a = 3,
-      .buffer = address,
-      .width = AGX_TEXTURE_BUFFER_WIDTH,
-      .height = DIV_ROUND_UP(size / 16, AGX_TEXTURE_BUFFER_WIDTH),
-      .stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4,
-      .layers = 1,
-      .levels = 1,
-   };
+   struct AGX_PBE semantic = {AGX_PBE_header};
+   semantic.dimension = AGX_TEXTURE_DIMENSION_2D;
+   semantic.layout = AGX_LAYOUT_LINEAR;
+   semantic.channels = AGX_CHANNELS_R32G32B32A32;
+   semantic.type = AGX_TEXTURE_TYPE_UINT;
+   semantic.swizzle_r = 0;
+   semantic.swizzle_g = 1;
+   semantic.swizzle_b = 2;
+   semantic.swizzle_a = 3;
+   semantic.buffer = address;
+   semantic.width = AGX_TEXTURE_BUFFER_WIDTH;
+   semantic.height = DIV_ROUND_UP(size / 16, AGX_TEXTURE_BUFFER_WIDTH);
+   semantic.stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4;
+   semantic.layers = 1;
+   semantic.levels = 1;
    const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
    if (!hk_pack_native_pbe(generation, pbe, &semantic))
       return false;
@@ -5162,18 +5175,30 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
  * to -0.22% at 64 MiB d=1/4/8 at ~277.7 GB/s R+W DRAM saturation with zero
  * serialization; G17P on a 20-core M4 Pro: +4.9% / +6.5% / +8.0% at
  * d=4/8/16, parity at d=1). The 5-core A18 Pro (also G17P) serializes queued
- * PBE copies (-2.27% / -7.14% at d=4/8), so the copy also needs
- * HK_PBE_QUEUED_COPY_MIN_CORES active GPU cores; every chip measured with at
- * least 8 gains. */
+ * PBE copies on uncached destinations (-2.27% / -7.14% at d=4/8 on drm/asahi),
+ * so uncached copies still require HK_PBE_QUEUED_COPY_MIN_CORES active GPU
+ * cores; every chip measured with at least 8 gains. When the destination is
+ * mapped GPU-cached (DRM_AURORA_VM_PROT_CACHED) on drm/aurora, however,
+ * compute stores trigger GPU L2 + SLC write-allocate/RFO thrashing on
+ * small-SLC single-MCC chips (+25% slower at 64 MiB on 5-core G17P), so
+ * GPU-cached destinations take the PBE write-bypass path even below
+ * HK_PBE_QUEUED_COPY_MIN_CORES. */
 #define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
 #define HK_G17P_COPY_PBE_MIN_SIZE (32u << 20)
 #define HK_PBE_QUEUED_COPY_MIN_CORES 8u
 
 static bool
-hk_pbe_queued_buffer_copy(const struct hk_device *dev)
+hk_pbe_queued_buffer_copy(const struct hk_device *dev,
+                          const struct hk_buffer *dst_buffer)
 {
-   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
-          agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
+   if (!agx_chip_pbe_queued_buffer_copy(dev->dev.chip))
+      return false;
+
+   if (agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES)
+      return true;
+
+   return dev->dev.aurora_v2 != NULL && dst_buffer != NULL &&
+          dst_buffer->gpu_cached;
 }
 
 /* Large buffer-to-buffer copies whose combined source+destination working set
@@ -5330,7 +5355,7 @@ hk_xfer_copybuffer2_range(struct hk_cmd_buffer *cmd,
    }
 
    struct hk_native_pbe_descriptor pbe;
-   if (hk_pbe_queued_buffer_copy(dev) &&
+   if (hk_pbe_queued_buffer_copy(dev, dst_buffer) &&
        src && (src & 15) == 0 && size <= UINT64_MAX - src &&
        hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, dst_offset,
                                     size, HK_G17P_COPY_PBE_MIN_SIZE, &pbe) &&
@@ -5398,6 +5423,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    }
 
    VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
    for (unsigned i = 0; i < info->regionCount; ) {
       VkBufferCopy2 region = info->pRegions[i++];
       if (!region.size)
@@ -5415,6 +5441,21 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       uint64_t src = hk_buffer_address_ro(src_buffer, region.srcOffset);
       uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
                                             region.dstOffset, region.size);
+      struct hk_native_pbe_descriptor pbe;
+      if (hk_pbe_queued_buffer_copy(dev, dst_buffer) && !src_buffer->va &&
+          !src_buffer->sparse_map && src && (src & 15) == 0 &&
+          region.size <= UINT64_MAX - src &&
+          hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, region.dstOffset,
+                                       region.size, HK_G17P_COPY_PBE_MIN_SIZE,
+                                       &pbe) &&
+          (dst + region.size <= src || src + region.size <= dst)) {
+         struct hk_meta_save save;
+         hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         hk_g17p_copy_buffer_pbe(cmd, src, info->dstBuffer, dst,
+                                 region.dstOffset, region.size, &pbe);
+         hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         continue;
+      }
       hk_cmd_copy(cmd, dst, src, region.size);
    }
 }
@@ -8435,10 +8476,10 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Keep compressed M5 B10G11R11 uploads bit-exact (including non-canonical
+   /* Keep compressed Gen9/Gen10 (AGX3B/AGX3C) B10G11R11 uploads bit-exact (including non-canonical
     * NaN payloads) by resetting/decompressing touched metadata tiles and
     * writing raw 32-bit words directly into the GPU-tiled body. */
-   if (agx_chip_hal300_path(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        hk_m5_copy_compressed_r11_buffer_to_image(
           cmd, src_buffer, dst_image, pCopyBufferToImageInfo))
       return;
@@ -8469,6 +8510,22 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_agx3_compressed_buffer_to_image(
          cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_upload_recording = was_xfer_upload;
+      return;
+   }
+
+   /* Upload compressed 2D colour levels through the compute imageblock and
+    * compressed PBE on AGX2 and native AGX3B (4-texel/thread 128-bit coalesced
+    * loads into a 32x32 tile instead of 1024-thread scalar meta copy or a
+    * graphics render pass). */
+   if (hk_g17p_block_upload_supported(dev, src_buffer, dst_image,
+                                      pCopyBufferToImageInfo)) {
+      struct hk_meta_save save;
+      const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      cmd->state.xfer_upload_recording = true;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_g17p_block_upload(cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       cmd->state.xfer_upload_recording = was_xfer_upload;
       return;
@@ -8509,20 +8566,6 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
                 cmd, dst_image, pCopyBufferToImageInfo))
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
-         hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-         cmd->state.xfer_upload_recording = was_xfer_upload;
-         return;
-      }
-      /* Upload compressed HAL200/AGX3B 2D levels through the compute
-       * imageblock and compressed PBE instead of a graphics render pass. */
-      if (hk_g17p_block_upload_supported(dev, src_buffer, dst_image,
-                                         pCopyBufferToImageInfo)) {
-         struct hk_meta_save save;
-         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
-         cmd->state.xfer_upload_recording = true;
-         hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-         hk_g17p_block_upload(cmd, src_buffer, dst_image,
-                              pCopyBufferToImageInfo);
          hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
          cmd->state.xfer_upload_recording = was_xfer_upload;
          return;
@@ -8697,7 +8740,7 @@ hk_xfer_copyimagetobuffer2(VkCommandBuffer commandBuffer,
       if (!hk_g17p_copy_compressed_image_to_buffer(
              cmd, src_image, pCopyImageToBufferInfo))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   } else if (agx_chip_hal300_path(dev->dev.chip) &&
+   } else if (agx_chip_agx3_path(dev->dev.chip) &&
               hk_m5_copy_compressed_r11_image_to_buffer(
                  cmd, src_image, pCopyImageToBufferInfo)) {
       /* Handled read-only and bit-exact via hybrid metadata/raw-body copy. */
@@ -8812,7 +8855,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_g17_m5(dev->dev.chip) ||
+      agx_chip_hal300_path(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
@@ -9540,7 +9583,7 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
    if (hk_agx3_copy_identical_image(cmd, src_image, dst_image, pCopyImageInfo))
       return;
 
-   if (agx_chip_hal300_path(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        (hk_m5_copy_compressed_r11_image(cmd, src_image, dst_image,
                                         pCopyImageInfo) ||
         hk_m5_copy_compressed_r11_image_staged(cmd, src_image, dst_image,
@@ -9825,6 +9868,22 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
    uint64_t addr =
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
+
+   struct hk_native_pbe_descriptor pbe;
+   const VkDeviceSize pbe_size = range & ~(VkDeviceSize)3;
+   if (hk_g17p_buffer_pbe_supported(dev, buffer, addr, dstOffset, pbe_size,
+                                    HK_G17P_FILL_PBE_MIN_SIZE, &pbe)) {
+      struct hk_meta_save save;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_meta_reserve_compute_attachment(cmd, addr, pbe_size);
+      hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset, pbe_size, data, &pbe);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      if (cmd->current_cs.cs) {
+         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                   addr, pbe_size);
+      }
+      return;
+   }
 
    if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
       uint64_t remaining = range / 16;

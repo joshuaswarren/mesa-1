@@ -1313,7 +1313,7 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    CHECK(orig_split->b.info.workgroup_size[0] == 16 &&
          orig_split->b.info.workgroup_size[1] == 32 &&
          orig_split->b.info.workgroup_size[2] == 1);
-   if (agx_chip_native_or_m5(chip)) {
+   if (agx_chip_agx3bc_path(chip)) {
       CHECK(orig_split->b.info.launch_size[0] == 16 &&
             orig_split->b.info.launch_size[1] == 16 &&
             orig_split->b.info.launch_size[2] == 1);
@@ -1390,6 +1390,7 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    orig_unsplit->b.info.launch_size[0] = 0;
    orig_unsplit->b.info.launch_size[1] = 0;
    orig_unsplit->b.info.launch_size[2] = 0;
+   orig_unsplit->info.agx3_root_reads &= ~HK_ROOT_PROVEN_WG_COALESCE_SAFE;
 
    f->cmd.state.cs.shader = cs_unsplit;
    hk_root_mark_dirty(&f->cmd.state.cs.descriptors);

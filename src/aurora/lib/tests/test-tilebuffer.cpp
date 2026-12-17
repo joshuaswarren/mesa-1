@@ -6,7 +6,7 @@
 #include "util/format/u_format.h"
 #include "agx_tilebuffer.h"
 #include "agx_bg_eot_key.h"
-#include "agx_g17p_compression.h"
+#include "agx3b_compression.h"
 #include "layout/layout.h"
 
 #include <vector>
@@ -1329,8 +1329,8 @@ TEST(Interchange, ModifierSupport)
    };
 
    /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15P),
-    * and Gen10 (M5/M6) refuse Interchange; G15G, G15S, G15C, G16G, and G17P admit
-    * it via AGX_CAP_GEN9_INTERCHANGE. */
+    * and G18G (M6) refuse Interchange; G15G, G15S, G15C, G16G, G17P, and
+    * M5 Gen10 (G17G/G17S/G17C/G17D) admit it. */
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G14G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15P));
@@ -1339,7 +1339,10 @@ TEST(Interchange, ModifierSupport)
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G15C));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G16G));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17P));
-   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G17G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17S));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17C));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17D));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G18G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_UNKNOWN));
 
@@ -1357,7 +1360,7 @@ TEST(Interchange, ModifierSupport)
 
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      const bool capable = agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
+      const bool capable = agx_chip_gen9_interchange(chip);
 
       EXPECT_EQ(agx_chip_supports_interchange(chip), capable) << c;
 

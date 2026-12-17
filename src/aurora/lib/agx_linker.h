@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <assert.h>
 #include "agx_bo.h"
 #include "agx_ioto_program_core.h"
 #include "agx_compile.h"
@@ -156,6 +157,11 @@ bool agx3_fragment_pixel_protocol_proven(const struct agx_shader_part *part);
 struct agx_velem_key {
    uint32_t divisor;
    uint16_t stride;
+
+   /* Optional canonical byte offset within the vertex binding for coalescing
+    * contiguous interleaved attribute loads (agx_nir_lower_vbo_raw()).
+    */
+   uint16_t offset;
    uint8_t format;
    bool instanced : 1;
 
@@ -165,11 +171,17 @@ struct agx_velem_key {
     */
    bool unaligned : 1;
 
-   /* Optional Vulkan vertex input binding index for sharing dynamic stride
-    * loads across attributes of the same binding (agx_nir_lower_vbo()). */
+   /* Optional vertex input binding index for sharing dynamic stride loads or
+    * coalescing interleaved attributes of the same binding.
+    */
    bool has_binding : 1;
    uint8_t binding : 5;
+
+   bool has_offset : 1;
+   uint8_t _pad0 : 7;
+   uint8_t _pad1;
 };
+static_assert(sizeof(struct agx_velem_key) == 12, "packed");
 
 struct agx_vs_prolog_key {
    struct agx_velem_key attribs[AGX_MAX_VBUFS];
@@ -200,6 +212,11 @@ struct agx_vs_prolog_key {
 
    /* Adjacency primitive to emulate */
    enum mesa_prim adjacency;
+
+   /* With a triangle strip with adjacency, whether the first vertex provokes:
+    * the order of odd triangles follows it (poly_map_adj_vertex()).
+    */
+   bool flatshade_first;
 
    /* Robustness settings for the vertex fetch */
    struct agx_robustness robustness;
@@ -566,6 +583,13 @@ agx_fs_epilog_tilebuffer_layout(const struct agx_fs_epilog_key *key)
  * not API state. Keep Gallium and Honeykrisp on the same epilog contract. */
 void agx_fs_epilog_apply_device_policy(enum agx_chip chip,
                                        struct agx_fs_epilog_key *key);
+
+/* Device-aware variant: uses agx_dev_native_graphics_preamble() so G15 parts
+ * running 27.2-era constant-program firmware follow the same blend policy as
+ * G16G and G17P. */
+struct agx_device;
+void agx_fs_epilog_apply_device_policy_dev(const struct agx_device *dev,
+                                           struct agx_fs_epilog_key *key);
 
 /* Depth/stencil exports run tests in the epilog just like alpha-to-coverage
  * can discard there. Forced-early main shaders have already run those tests. */

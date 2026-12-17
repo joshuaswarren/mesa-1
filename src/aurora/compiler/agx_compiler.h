@@ -15,6 +15,7 @@
 #include "util/u_worklist.h"
 #include "agx_compile.h"
 #include "agx_opcodes.h"
+#include "agx3_alu_core.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -198,6 +199,16 @@ agx_immediate(uint32_t imm)
    return (agx_index){
       .value = imm,
       .size = AGX_SIZE_16,
+      .type = AGX_INDEX_IMMEDIATE,
+   };
+}
+
+static inline agx_index
+agx_immediate32(uint32_t imm)
+{
+   return (agx_index){
+      .value = imm,
+      .size = AGX_SIZE_32,
       .type = AGX_INDEX_IMMEDIATE,
    };
 }
@@ -515,6 +526,9 @@ typedef struct {
     * ACCESS_CAN_REORDER and ACCESS_RESTRICT, not coherent): the M5 copy
     * schedule may move it across memory stores. */
    bool memory_can_reorder : 1;
+   /* Device load that may execute where the program would not have reached
+    * it (NIR ACCESS_CAN_SPECULATE, not coherent). */
+   bool memory_can_speculate : 1;
    /* AGX3 memory index scale excludes the access-format size. */
    bool memory_index_is_bytes : 1;
    /* Raw subword memory elements use packed payloads (device loads use
@@ -550,6 +564,15 @@ typedef struct {
     * step instead of fusing into a direct-to-bf16 instruction. */
    bool no_contraction : 1;
 
+   /* An f32-to-f16 narrowing (FADD of exact -0.0 into a 16-bit destination,
+    * from nir_op_f2f16_rtz) that rounds toward zero instead of to nearest
+    * even. The packer sets field 15 of the f32add for it, and no pass may
+    * fuse it into its producer or merge it with a round-to-nearest-even
+    * narrowing. This is not `round`: that shares a union with `imm`, and
+    * AGX_ROUND_RTZ is 0, so every zero-initialised narrowing would read as
+    * toward zero. */
+   bool round_toward_zero : 1;
+
    /* FCMPSEL: a selected immediate was folded as a minifloat by the optimizer
     * (AGX3C 32-bit fself or AGX3B tied min/max), rather than raw integer bits. */
    bool fcmpsel_minifloat_select : 1;
@@ -565,14 +588,15 @@ typedef struct {
     * two scalar producers and their consuming sample here; the packer assigns
     * their shared scoreboard slot after physical register allocation. */
    bool agx3_tex_coord_stage : 1;
-   bool agx3_tex_coord_component : 1;
+   uint8_t agx3_tex_coord_component : 2;
    bool agx3_tex_coord_start : 1;
    bool agx3_tex_coords_staged : 1;
    bool agx3_cube_scalar_coords  : 1;
 
    /* M5 texel fetch or 2D sample with independent scalar coordinates:
     * src[0] is x, src[6] is y and src[7] is the sample index of a
-    * multisampled read or the layer of an array read (null otherwise). The
+    * multisampled read or the layer of an array read (null otherwise).
+    * AGX3C can take immediate zero for a standalone array layer. The
     * staging COPYs read each component where it lives, so no contiguous
     * coordinate vector has to be collected for the read. */
    bool agx3_split_coords : 1;
@@ -691,6 +715,26 @@ typedef struct agx_block {
    /** Available for passes to use for metadata */
    uint8_t pass_flags;
 } agx_block;
+
+/* Transient scoreboard trace for comparing straight-line vertex programs.
+ * Positions are byte offsets at emission, then native instruction indices.
+ */
+struct agx_vs_event {
+   unsigned pos;
+   uint16_t op;
+   uint8_t slot, wait;
+};
+
+struct agx_vs_schedule {
+   struct agx_vs_event *events;
+   unsigned count;
+};
+
+bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
+                            const struct agx_vs_schedule *trial);
+unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
+bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
+                               const struct agx_shader_info *trial);
 
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {
@@ -835,6 +879,7 @@ typedef struct {
    unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
+   struct agx_vs_schedule *vs_schedule;
 
    /* Opt-in live-width load scheduling budget in register halves (e.g. 16, 24,
     * or 32) for pure, non-coherent load blocks (0 disables live-width trials),
@@ -1435,6 +1480,31 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
    return coord;
 }
 
+/* A standalone layer occupies a whole sampler word. A register level,
+ * minimum or dynamic offset needs its own bits of the same word.
+ */
+static inline bool
+agx3_standalone_layer(const agx_instr *I)
+{
+   return I->dim == AGX_DIM_2D_ARRAY && !I->query_lod && !I->sparse &&
+          (!I->offset || I->offset_xyz) &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+           ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+             I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE));
+}
+
+static inline bool
+agx3_tex_zero_layer(const agx_instr *I)
+{
+   assert(I->agx3_split_coords && I->nr_srcs == 8);
+   const agx_index layer = I->src[7];
+   return layer.type == AGX_INDEX_IMMEDIATE && layer.value == 0 &&
+          layer.size == AGX_SIZE_16 && agx_channels(layer) == 1 &&
+          !layer.memory && !layer.abs && !layer.neg && agx3_standalone_layer(I);
+}
+
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
@@ -1468,6 +1538,11 @@ struct agx3b_uniform_shift;
 bool agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
                                     bool post_ra, struct agx3b_uniform_shift *out);
 
+bool agx3b_is_unary_float_op(enum agx_opcode op);
+bool agx3b_uniform_unary_float_instruction(const agx_context *ctx,
+                                           const agx_instr *I, bool post_ra,
+                                           enum agx3b_unary_float_op *out_op);
+
 bool agx_instr_accepts_uniform(enum agx_isa_encoding encoding,
                                enum agx_opcode op, unsigned src_index,
                                unsigned value, enum agx_size size);
@@ -1492,13 +1567,18 @@ void agx_lower_spill(agx_context *ctx);
 void agx3_schedule_static_fills(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
-const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
-                                       const agx_instr *fetch,
-                                       bool allow_samples, bool same_op_only);
+const agx_instr *agx3_m5_next_fetch(const agx_block *block,
+                                    const agx_instr *fetch, bool allow_samples,
+                                    bool same_op_only, bool allow_array);
+const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
+                                           const agx_instr *sample,
+                                           bool allow_interleaved);
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
                                         bool allow_packed_level);
+bool agx3_m5_banked_2d_grad(const agx_instr *I);
+bool agx3_m5_banked_explicit_3d(const agx_instr *I);
 const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
@@ -1508,6 +1588,7 @@ bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
+bool agx3_fold_m5_zero_layers(agx_context *ctx);
 bool agx3_reserve_cube_scratch(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
 void agx3_lower_m5_live_scalar_lods(agx_context *ctx);
@@ -1560,6 +1641,7 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
+bool agx3c_private_tex_coords(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
 struct agx_sample_overlap_stats {
    uint32_t nonloop_overlaps;
@@ -1652,6 +1734,10 @@ static inline bool
 agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
+           (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
+            ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
+            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d &&
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;

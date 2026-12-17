@@ -220,6 +220,13 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
          continue;
       if (def->saturate)
          continue;
+      /* A toward-zero narrowing packs one plain f32 register source
+       * (agx3_falu_narrow_f32_rtz). Keep a modifier or a widening in its own
+       * move rather than give the narrowing a form it does not have. */
+      if (ins->round_toward_zero &&
+          (def->src[0].abs || def->src[0].neg || src.abs || src.neg ||
+           def->src[0].size != AGX_SIZE_32))
+         continue;
       if (ins->op == AGX_OPCODE_FCMPSEL && s >= 2)
          continue;
 
@@ -441,6 +448,15 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
          continue;
 
       const agx_index folded = agx_compose_float_src(src, def->src[0]);
+
+      /* AGX3 half-input SRSQRT (agx3_alu_sqrt_step_half) only encodes a plain
+       * 16-bit source: the packer refuses .abs/.neg on a half SRSQRT source.
+       * Keep the move separate when folding would leave a modified 16-bit
+       * source. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          ins->op == AGX_OPCODE_SRSQRT && folded.size == AGX_SIZE_16 &&
+          (folded.abs || folded.neg))
+         continue;
 
       /* AGX3B (and non-G18G AGX3C) native half widening (agx3_alu_widen_half)
        * encodes abs(h16) or neg(h16), but refuses combined -abs(h16). */
@@ -935,6 +951,17 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->op == AGX_OPCODE_FFMA_BF16_AGX3)
          continue;
 
+      /* AGX3 unary float ops read register (or AGX3B uniform) sources only and
+       * have no minifloat-immediate encoding; keep constants in registers. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          (I->op == AGX_OPCODE_SRSQRT || I->op == AGX_OPCODE_RSQRT ||
+           I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_LOG2 ||
+           I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_FLOOR ||
+           I->op == AGX_OPCODE_CEIL || I->op == AGX_OPCODE_TRUNC ||
+           I->op == AGX_OPCODE_ROUNDEVEN || I->op == AGX_OPCODE_SINC_AGX3 ||
+           I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -998,13 +1025,13 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* AGX3B's immediate-addend FMA and immediate-operand FMUL forms carry no
-       * saturate bit, so keep a constant operand in its register on a saturated
-       * FFMA (addend) or saturated FMUL. G18G's saturated and f32->f16
-       * narrowing FADD/FMUL/FFMA forms take register/uniform operands only, so
-       * never inline immediates into them. */
+      /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
+       * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
+       * in registers. G18G's saturated and f32->f16 narrowing FADD/FMUL/FFMA
+       * forms take register/uniform operands only, so never inline immediates
+       * into them. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->saturate &&
+          I->saturate && I->dest[0].size != AGX_SIZE_32 &&
           ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
          continue;
       if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
@@ -1255,11 +1282,16 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (use->src[0].neg || use->src[0].abs)
       return false;
 
+   /* No producer has a toward-zero narrowing destination: a direct f16
+    * destination of FMUL, FADD or FFMA rounds to nearest even. */
+   if (use->round_toward_zero)
+      return false;
+
    /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
     * Pulling that modifier into its producer invents saturated forms for
     * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
-    * and FMUL do have saturated forms (except FFMA with an immediate addend
-    * and FMUL with an immediate operand), and G18G encodes saturated 32-bit
+    * and FMUL all have native saturated forms (including minifloat immediates
+    * via f32mul.ep2/3 and f32fma.ep4/5), and G18G encodes saturated 32-bit
     * and f32->f16 narrowing FFMA, FADD, and FMUL when no operand is an
     * immediate; every other producer keeps the separate saturate. */
    if (ctx->key &&
@@ -1271,12 +1303,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
           I->dest[0].size == AGX_SIZE_32 &&
           use->dest[0].size == AGX_SIZE_32 &&
           (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-           I->op == AGX_OPCODE_FMUL) &&
-          !(I->op == AGX_OPCODE_FFMA &&
-            I->src[2].type == AGX_INDEX_IMMEDIATE) &&
-          !(I->op == AGX_OPCODE_FMUL &&
-            (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-             I->src[1].type == AGX_INDEX_IMMEDIATE))) {
+           I->op == AGX_OPCODE_FMUL)) {
          allow_sat = true;
       } else if (agx_is_g18g(&ctx->key->dev) &&
                  I->dest[0].size == AGX_SIZE_32 &&
@@ -1302,7 +1329,8 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * separate saturating move there. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        use->saturate &&
-       (I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_RSQRT))
+       (I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_RSQRT ||
+        I->op == AGX_OPCODE_SRSQRT))
       return false;
 
    /* AGX3's projective reciprocal and multiply are the native f32rcp and
@@ -1376,12 +1404,13 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * width. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
-       I->src[0].size == AGX_SIZE_32 &&
-       (I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_LOG2 ||
-        I->op == AGX_OPCODE_FLOOR || I->op == AGX_OPCODE_CEIL ||
-        I->op == AGX_OPCODE_TRUNC || I->op == AGX_OPCODE_ROUNDEVEN ||
-        I->op == AGX_OPCODE_RSQRT || I->op == AGX_OPCODE_DFDX ||
-        I->op == AGX_OPCODE_DFDY))
+       (I->op == AGX_OPCODE_SRSQRT ||
+        (I->src[0].size == AGX_SIZE_32 &&
+         (I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_LOG2 ||
+          I->op == AGX_OPCODE_FLOOR || I->op == AGX_OPCODE_CEIL ||
+          I->op == AGX_OPCODE_TRUNC || I->op == AGX_OPCODE_ROUNDEVEN ||
+          I->op == AGX_OPCODE_RSQRT || I->op == AGX_OPCODE_DFDX ||
+          I->op == AGX_OPCODE_DFDY))))
       return false;
 
    /* saturate(saturate(x)) = saturate(x) */
@@ -2887,8 +2916,11 @@ agx_optimizer_forward(agx_context *ctx)
          if (I->src[0].neg)
             value = -value;
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         const uint16_t half = I->round_toward_zero
+                                  ? _mesa_float_to_float16_rtz(value)
+                                  : _mesa_float_to_half(value);
          agx_instr *mov = agx_mov_imm_to(&b, I->dest[0],
-            I->dest[0].size == AGX_SIZE_16 ? _mesa_float_to_half(value) : fui(value));
+            I->dest[0].size == AGX_SIZE_16 ? half : fui(value));
          defs[I->dest[0].value] = mov;
          agx_remove_instruction(I);
          continue;

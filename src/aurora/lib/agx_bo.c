@@ -12,6 +12,7 @@
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "decode.h"
 #include "layout.h"
 
@@ -186,10 +187,7 @@ agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
 static void
 agx_bo_cache_free_list(struct agx_device *dev, struct list_head *evicted)
 {
-   list_for_each_entry_safe(struct agx_bo, entry, evicted, bucket_link) {
-      list_del(&entry->bucket_link);
-      agx_bo_free(dev, entry);
-   }
+   agx_bo_free_list(dev, evicted);
 }
 
 struct agx_bo *
@@ -711,8 +709,8 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
             p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
       }
 
-      if (dev->debug &
-          (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
+      if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+          !(bo->flags & AGX_BO_GPU_CACHED))
          agxdecode_track_free(dev->agxdecode, bo);
 
       if (!agx_bo_cache_put(dev, bo))
@@ -743,9 +741,12 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 
    int ret = 0;
    if (!p_atomic_read(&bo->ro_shadow_bound)) {
+      const uint32_t bind_flags =
+         DRM_ASAHI_BIND_READ | agx_aurora_bind_cache_flags(dev, bo) |
+         ((bo->flags & AGX_BO_CACHED) ? DRM_ASAHI_BIND_CACHED : 0);
       ret = agx_bo_bind_with_guard(dev, bo, bo->va,
                                    agx_rw_addr_to_ro(dev, bo->va->addr),
-                                   bo->size, 0, DRM_ASAHI_BIND_READ, true);
+                                   bo->size, 0, bind_flags, true);
       if (!ret)
          p_atomic_set(&bo->ro_shadow_bound, true);
    }
@@ -769,8 +770,8 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
       p_atomic_add(&dev->live_bo_size_counter->value, bo->size);
    }
 
-   if (dev->debug &
-       (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
+   if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+       !(bo->flags & AGX_BO_GPU_CACHED)) {
       agx_bo_map(bo);
       agxdecode_track_alloc(dev->agxdecode, bo);
    }
@@ -809,8 +810,17 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    size = ALIGN_POT(size, AIL_PAGESIZE);
    align = MAX2(align, AIL_PAGESIZE);
 
+   /* GPU-cached BOs cannot be safely zeroed from the CPU while bound with
+    * PTE_ATTR_CACHED. Allocate a fresh kernel-zeroed BO instead of reusing
+    * one from the BO cache, and strip AGX_BO_ZERO_ON_REUSE so it can still
+    * recycle for ordinary GPU-cached allocations when freed. */
+   const bool gpu_cached = flags & (AGX_BO_GPU_CACHED | AGX_BO_CACHED);
+   const bool skip_cache = gpu_cached && (flags & AGX_BO_ZERO_ON_REUSE);
+   if (skip_cache)
+      flags &= ~AGX_BO_ZERO_ON_REUSE;
+
    /* See if we have a BO already in the cache */
-   bo = agx_bo_cache_fetch(dev, size, align, flags, true);
+   bo = skip_cache ? NULL : agx_bo_cache_fetch(dev, size, align, flags, true);
    reused = bo != NULL;
 
    /* Update stats based on the first attempt to fetch */
@@ -845,7 +855,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     */
    if (!bo)
       bo = dev->ops.bo_alloc(dev, size, align, flags, NULL);
-   if (!bo) {
+   if (!bo && !skip_cache) {
       bo = agx_bo_cache_fetch(dev, size, align, flags, false);
       reused = bo != NULL;
    }
@@ -890,6 +900,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
    if (reused && (flags & AGX_BO_ZERO_ON_REUSE)) {
+      assert(!(bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_CACHED)));
       void *map = agx_bo_map(bo);
       if (!map) {
          simple_mtx_lock(&dev->bo_map_lock);

@@ -120,6 +120,14 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                agx_validate_assert(src.size == I->dest[0].size &&
                                    src.size == AGX_SIZE_32);
             }
+         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
+                    ((I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+                     I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) {
+            /* AGX3B direct immediate staging (`clr` / `ldimm.ep2`) carries an
+             * arbitrary 32-bit raw bit pattern in `src.value`. */
+            agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
+                                !src.neg && !src.memory &&
+                                agx_channels(src) == 1);
          } else {
             agx_validate_assert(src.size ==
                                 (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
@@ -361,6 +369,12 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
               (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
                 I->dim == AGX_DIM_3D))));
+      /* AIR uses a 16-bit literal even for a full-word zero publication. */
+      if (s == 7 && I->src[s].type == AGX_INDEX_IMMEDIATE) {
+         assert(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                agx3_tex_zero_layer(I));
+         return 1;
+      }
       return 2;
    }
 

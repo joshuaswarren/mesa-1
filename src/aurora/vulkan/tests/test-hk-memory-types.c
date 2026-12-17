@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "aurora/lib/agx_bo.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
@@ -34,6 +35,8 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    struct hk_physical_device pdev = {0};
    struct hk_device dev = {0};
    pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = AGX_CHIP_G13G;
+   strcpy(pdev.dev.name, "test");
    dev.vk.physical = &pdev.vk;
    vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
 
@@ -50,14 +53,54 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    const VkMemoryPropertyFlags uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   assert(pdev.mem_types[0].propertyFlags ==
-          (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
-   assert(pdev.mem_types[1].propertyFlags == uma);
+   /* Pure DEVICE_LOCAL subsets precede their host-visible supersets. */
+   unsigned hv = 0;
    if (expect_dev_local)
-      assert(pdev.mem_types[2].propertyFlags ==
+      assert(pdev.mem_types[hv++].propertyFlags ==
              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   assert(pdev.mem_types[hv++].propertyFlags ==
+          (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+   assert(pdev.mem_types[hv++].propertyFlags == uma);
+   assert(hv == pdev.mem_type_count);
    for (unsigned i = 0; i < pdev.mem_type_count; i++)
       assert(pdev.mem_types[i].heapIndex == 0);
+
+   struct vk_features features = {0};
+   struct vk_properties dev_props = {0};
+   hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+   assert(dev_props.identicalMemoryTypeRequirements == !expect_dev_local);
+
+   if (expect_dev_local) {
+      VkImageStencilUsageCreateInfo stencil_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+         .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+      };
+      VkImageCreateInfo ds_ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &stencil_usage,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkDeviceImageMemoryRequirements req_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+         .pCreateInfo = &ds_ici,
+      };
+      VkMemoryRequirements2 req = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &req_info, &req);
+      /* HOST_TRANSFER images take only the two host-visible types, now at
+       * indices 1 and 2 with the pure DEVICE_LOCAL type first. */
+      assert(req.memoryRequirements.memoryTypeBits == 0x6u);
+   }
 
    VkMemoryFdPropertiesKHR props = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
@@ -96,5 +139,213 @@ main(void)
    test_memory_types("Test Red Dead Redemption 2", "SGA", false, 0);
    test_memory_types("Red Dead Redemption 2 Demo", "SGA", false, 0);
    test_memory_types("Red Dead Redemption 2", "SGA", true, 0);
+
+   /* On drm/aurora (aurora_v2 != NULL), pure DEVICE_LOCAL is always exposed at
+    * index 0 in strict-subset order, and external dma-buf/HOST_TRANSFER
+    * queries exclude index 0 so GPU-cached private memory is never shared or
+    * CPU-mapped. */
+   {
+      struct hk_instance instance = {0};
+      struct hk_physical_device pdev = {0};
+      struct hk_device dev = {0};
+      struct agx_aurora_v2_state v2 = {0};
+      pdev.vk.instance = &instance.vk;
+      pdev.dev.chip = AGX_CHIP_G17G;
+      strcpy(pdev.dev.name, "test");
+      pdev.dev.aurora_v2 = &v2;
+      dev.vk.physical = &pdev.vk;
+      dev.dev.aurora_v2 = &v2;
+      vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
+
+      const driConfigFileParseParams params = {
+         .driverName = "hk",
+         .applicationName = "Other game",
+         .engineName = "vkd3d-proton",
+      };
+      hk_parse_dri_options(&instance.drirc, &params);
+
+      hk_init_memory_types(&pdev, 0);
+      assert(pdev.mem_type_count == 3);
+      const VkMemoryPropertyFlags uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      assert(pdev.mem_types[0].propertyFlags ==
+             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      assert(pdev.mem_types[1].propertyFlags == uma);
+      assert(pdev.mem_types[2].propertyFlags ==
+             (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+
+      struct vk_features features = {0};
+      struct vk_properties dev_props = {0};
+      hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+      assert(!dev_props.identicalMemoryTypeRequirements);
+
+      VkMemoryFdPropertiesKHR props = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+      };
+      assert(hk_GetMemoryFdPropertiesKHR(
+                hk_device_to_handle(&dev),
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, 42,
+                &props) == VK_SUCCESS);
+      assert(props.memoryTypeBits == 0x6u);
+      assert(shared_bo.refcnt == 1);
+
+      VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      VkDeviceImageMemoryRequirements req_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+         .pCreateInfo = &ici,
+      };
+      VkMemoryRequirements2 req = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x7u);
+
+      ici.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x6u);
+
+      /* Separate stencil HOST_TRANSFER_BIT must also exclude non-HOST_VISIBLE
+       * memory types even when depth usage lacks HOST_TRANSFER_BIT. */
+      VkImageStencilUsageCreateInfo stencil_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+         .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkImageCreateInfo ds_ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &stencil_usage,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkDeviceImageMemoryRequirements ds_req_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+         .pCreateInfo = &ds_ici,
+      };
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &ds_req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x7u);
+
+      stencil_usage.stencilUsage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &ds_req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x6u);
+
+      ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      VkExternalMemoryImageCreateInfo ext_ici = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      ici.pNext = &ext_ici;
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x6u);
+
+      driDestroyOptionCache(&instance.drirc.options);
+      driDestroyOptionInfo(&instance.drirc.available_options);
+      vk_object_base_finish(&dev.vk.base);
+   }
+
+   /* Cached weights type + device_local_only_memory_type together: four
+    * memory types must fit the table, pure DEVICE_LOCAL types precede the
+    * host-visible supersets, and the cached type stays excluded from images
+    * and external handles. */
+   {
+      struct hk_instance instance = {0};
+      struct hk_physical_device pdev = {0};
+      struct hk_device dev = {0};
+      pdev.vk.instance = &instance.vk;
+      pdev.dev.chip = AGX_CHIP_G17G;
+      strcpy(pdev.dev.name, "test");
+      dev.vk.physical = &pdev.vk;
+      vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
+
+      const driConfigFileParseParams params = {
+         .driverName = "hk",
+         .applicationName = "Red Dead Redemption 2",
+         .engineName = "SGA",
+      };
+      hk_parse_dri_options(&instance.drirc, &params);
+
+      /* What hk_create_drm_physical_device() registers before
+       * hk_init_memory_types() when cached binds are supported. */
+      pdev.has_cached_weights_type = true;
+      pdev.cached_weights_type = 0;
+      pdev.mem_types[0] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = 0,
+      };
+      pdev.mem_type_count = 1;
+
+      hk_init_memory_types(&pdev, 0);
+      assert(pdev.mem_type_count == 4);
+      const VkMemoryPropertyFlags dl =
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      const VkMemoryPropertyFlags uma = dl |
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      assert(pdev.mem_types[0].propertyFlags == dl);
+      assert(pdev.mem_types[1].propertyFlags == dl);
+      assert(pdev.mem_types[2].propertyFlags ==
+             (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+      assert(pdev.mem_types[3].propertyFlags == uma);
+
+      VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+      };
+      VkDeviceImageMemoryRequirements req_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+         .pCreateInfo = &ici,
+      };
+      VkMemoryRequirements2 req = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0xCu);
+
+      VkMemoryFdPropertiesKHR props = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+      };
+      assert(hk_GetMemoryFdPropertiesKHR(
+                hk_device_to_handle(&dev),
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, 42,
+                &props) == VK_SUCCESS);
+      /* Every type but the cached weights type (index 0) takes dma-buf
+       * handles on drm/asahi. */
+      assert(props.memoryTypeBits == 0xEu);
+      assert(shared_bo.refcnt == 1);
+
+      driDestroyOptionCache(&instance.drirc.options);
+      driDestroyOptionInfo(&instance.drirc.available_options);
+      vk_object_base_finish(&dev.vk.base);
+   }
    return 0;
 }

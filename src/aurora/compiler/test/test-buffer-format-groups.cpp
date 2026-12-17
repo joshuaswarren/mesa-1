@@ -174,6 +174,7 @@ struct BufferGraphEvaluator {
             case nir_op_iadd: result[c] = src(0) + src(1); break;
             case nir_op_imul: result[c] = src(0) * src(1); break;
             case nir_op_umax: result[c] = std::max(src(0), src(1)); break;
+            case nir_op_usub_sat: result[c] = src(0) > src(1) ? src(0) - src(1) : 0; break;
             case nir_op_ult: result[c] = src(0) < src(1); break;
             case nir_op_ishl: result[c] = src(0) << (src(1) & 63); break;
             case nir_op_ushr: result[c] = src(0) >> (src(1) & 63); break;
@@ -187,6 +188,8 @@ struct BufferGraphEvaluator {
             case nir_op_ieq: result[c] = src(0) == src(1); break;
             case nir_op_ine: result[c] = src(0) != src(1); break;
             case nir_op_iand: result[c] = src(0) & src(1); break;
+            case nir_op_ior: result[c] = src(0) | src(1); break;
+            case nir_op_ixor: result[c] = src(0) ^ src(1); break;
             case nir_op_inot: result[c] = ~src(0); break;
             case nir_op_bcsel: result[c] = src(0) ? src(1) : src(2); break;
             default: ADD_FAILURE() << "Unhandled ALU " << nir_op_infos[alu->op].name;
@@ -299,6 +302,69 @@ struct BufferGraphEvaluator {
       }
    }
 };
+
+/* Reads of a view past 2^28 texels (AGX_G17P_BUFFER_TEXTURE_RAW_LONG_*) */
+static unsigned
+count_long_reads(struct exec_list *list)
+{
+   unsigned count = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count += count_long_reads(&nif->then_list);
+         count += count_long_reads(&nif->else_list);
+      } else if (node->type == nir_cf_node_block) {
+         /* libagx_buffer_raw_load() starts by comparing the kind with
+          * its first long kind. */
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_alu ||
+                nir_instr_as_alu(instr)->op != nir_op_ieq)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            for (unsigned i = 0; i < 2; ++i) {
+               count += nir_src_is_const(alu->src[1 - i].src) &&
+                        nir_src_as_uint(alu->src[1 - i].src) ==
+                           AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 &&
+                        is_metadata(alu->src[i].src.ssa,
+                                    AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET);
+            }
+         }
+      }
+   }
+   return count;
+}
+
+/* A long view is raw memory on whichever side of a group's choice it lands:
+ * a 32-bit group sends every kind but RAW_NONE to the memory side, a narrower
+ * one only RGB32, so its hardware side must still read long views as memory.
+ */
+TEST(BufferFormatGroups, ReadsLongViewsOnEitherSideOfTheChoice)
+{
+   for (unsigned bit_size : {32u, 16u}) {
+      SCOPED_TRACE(::testing::Message() << bit_size << "-bit");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "long buffer views");
+      nir_def *input = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *handle = nir_imm_int(&b, 7);
+      nir_def *lod = nir_imm_int(&b, 0);
+      const nir_alu_type type =
+         nir_alu_type(nir_type_uint | bit_size);
+      std::vector<nir_def *> reads;
+      for (unsigned i = 0; i < 4; ++i)
+         reads.push_back(&buffer_fetch(&b, handle, nir_iadd_imm(&b, input, i),
+                                      lod, type, false, bit_size)->def);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_global(&b, reads[i], nir_imm_int64(&b, 0x200000 + 16 * i));
+      lower_buffer_shader(b.shader);
+      auto choices = format_choices(b.shader);
+      ASSERT_EQ(choices.size(), 1u);
+      /* The memory side's in-bounds and per-read copies */
+      EXPECT_EQ(count_long_reads(&choices[0]->then_list), 2 * 4u);
+      EXPECT_EQ(count_long_reads(&choices[0]->else_list),
+                bit_size == 32 ? 0u : 4u);
+      ralloc_free(b.shader);
+   }
+}
 
 TEST(BufferFormatGroups, GroupsIndependentReadsAndPreservesBothReadPaths)
 {
@@ -666,7 +732,10 @@ TEST(BufferFormatGroups, GraphicsDependentSpanAndRgba32RawPath)
                EXPECT_EQ(eval.outputs[4][0], uint32_t(e0[0] + 5u));
 
                if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32) {
-                  EXPECT_EQ(eval.rgba_reads, 4u);
+                  unsigned in_bounds =
+                     unsigned(idx < elements) + unsigned(idx + 1u < elements) +
+                     unsigned(dep < elements) + unsigned(dep + 1u < elements);
+                  EXPECT_EQ(eval.rgba_reads, in_bounds);
                   EXPECT_EQ(eval.texture_reads, 0u);
                } else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
                   EXPECT_EQ(eval.rgba_reads, 0u);
@@ -704,7 +773,10 @@ TEST(BufferFormatGroups, ComputeRgba32RawPathAndOobZero)
          eval.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
          eval.list(&nir_shader_get_entrypoint(b.shader)->body);
          ASSERT_EQ(eval.outputs.size(), 4u);
-         EXPECT_EQ(eval.rgba_reads, 4u);
+         unsigned in_bounds = 0;
+         for (unsigned i = 0; i < 4; ++i)
+            in_bounds += unsigned(uint32_t(idx + i) < elements);
+         EXPECT_EQ(eval.rgba_reads, in_bounds);
          EXPECT_EQ(eval.texture_reads, 0u);
          for (unsigned i = 0; i < 4; ++i) {
             uint32_t coord = idx + i;
@@ -792,4 +864,163 @@ TEST(BufferFormatGroups, Non32BitTxfIgnoresRgba32RawMode)
       }
       ralloc_free(b.shader);
    }
+}
+
+TEST(BufferFormatGroups, Rgba32FastPathKeepsUniformBaseAndShift4)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vs rgba32 uniform base");
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *handle = nir_imm_int(&b, 7);
+   nir_def *lod = nir_imm_int(&b, 0);
+
+   nir_def *f0 = &buffer_fetch(&b, handle, vid, lod)->def;
+   nir_def *f1 = &buffer_fetch(&b, handle, nir_iadd_imm(&b, vid, 1), lod)->def;
+   nir_def *dep = nir_iand_imm(&b, nir_channel(&b, f1, 1), 15);
+   nir_def *f2 = &buffer_fetch(&b, handle, dep, lod)->def;
+   nir_def *f3 = &buffer_fetch(&b, handle, nir_iadd_imm(&b, dep, 1), lod)->def;
+
+   nir_store_global(&b, f0, nir_imm_int64(&b, 0x200000));
+   nir_store_global(&b, nir_channels(&b, f1, 0x3), nir_imm_int64(&b, 0x200010));
+   nir_store_global(&b, f2, nir_imm_int64(&b, 0x200020));
+   nir_store_global(&b, nir_channel(&b, f3, 0), nir_imm_int64(&b, 0x200030));
+
+   EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
+      b.shader, 9, false, 0, false));
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_algebraic(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_cse(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
+   nir_lower_mem_access_bit_sizes_options mem_opts = {};
+   mem_opts.modes = (nir_variable_mode)(nir_var_mem_global | nir_var_mem_constant);
+   mem_opts.callback = [](nir_intrinsic_op, uint8_t bytes, uint8_t bit_size,
+                          uint32_t, uint32_t, bool, enum gl_access_qualifier,
+                          const void *) -> nir_mem_access_size_align {
+      uint8_t bs = bit_size == 64 ? 32 : bit_size;
+      uint8_t comps = MIN2((unsigned)(bytes / (bs / 8)), 4u);
+      nir_mem_access_size_align res = {};
+      res.num_components = comps;
+      res.bit_size = bs;
+      res.align = bs / 8;
+      res.shift = nir_mem_access_shift_method_scalar;
+      return res;
+   };
+   NIR_PASS(_, b.shader, nir_lower_mem_access_bit_sizes, &mem_opts);
+   NIR_PASS(_, b.shader, agx_nir_fuse_lea);
+   NIR_PASS(_, b.shader, agx_nir_lower_address, true, true, false);
+   nir_opt_dce(b.shader);
+   nir_divergence_analysis(b.shader);
+   nir_validate_shader(b.shader, "after rgba32 address lowering");
+
+   unsigned uniform_shift2_loads = 0;
+   unsigned byte_off16_loads = 0;
+   unsigned zero_page_consts = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const) {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.bit_size == 64 &&
+                nir_const_value_as_uint(lc->value[0], 64) ==
+                   AGX_ZERO_PAGE_ADDRESS)
+               ++zero_page_consts;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
+                !intr->src[0].ssa->divergent &&
+                nir_intrinsic_format(intr) == PIPE_FORMAT_R32_UINT) {
+               unsigned mem_base = nir_intrinsic_base(intr);
+               unsigned shift = mem_base & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+               int16_t byte_off =
+                  (int16_t)(mem_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+               if (shift == 2) {
+                  ++uniform_shift2_loads;
+                  if (byte_off == 16)
+                     ++byte_off16_loads;
+               }
+            }
+         }
+      }
+   }
+
+   /* Both waves fast paths (2+2) plus slow-path fallbacks (2+2) all keep
+    * uniform 64-bit base + hardware shift=2 (*16B); fast paths also fold +16B
+    * byte offset on the second load of each pair, with zero zero-page refs. */
+   EXPECT_GE(uniform_shift2_loads, 8u);
+   EXPECT_GE(byte_off16_loads, 2u);
+   EXPECT_EQ(zero_page_consts, 0u);
+   ralloc_free(b.shader);
+}
+
+TEST(BufferFormatGroups, Rgba32BatchEdgeCasesWrapAndArbitraryCoords)
+{
+   /* Test offset-only pair (idx+1, idx+2) where idx == UINT32_MAX wraps to 0
+    * (in-bounds) and arbitrary non-offset coords (idx, idx ^ 3). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vs rgba32 batch edge cases");
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *handle = nir_imm_int(&b, 7);
+   nir_def *lod = nir_imm_int(&b, 0);
+
+   nir_def *f0 = &buffer_fetch(&b, handle, nir_iadd_imm(&b, vid, 1), lod)->def;
+   nir_def *f1 = &buffer_fetch(&b, handle, nir_iadd_imm(&b, vid, 2), lod)->def;
+   nir_def *dep = nir_iand_imm(&b, nir_channel(&b, f1, 0), 15);
+   nir_def *f2 = &buffer_fetch(&b, handle, dep, lod)->def;
+   nir_def *f3 = &buffer_fetch(&b, handle, nir_ixor(&b, dep, nir_imm_int(&b, 3)), lod)->def;
+
+   nir_store_global(&b, f0, nir_imm_int64(&b, 0x200000));
+   nir_store_global(&b, f1, nir_imm_int64(&b, 0x200010));
+   nir_store_global(&b, f2, nir_imm_int64(&b, 0x200020));
+   nir_store_global(&b, f3, nir_imm_int64(&b, 0x200030));
+
+   EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
+      b.shader, 9, false, 0, false));
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_algebraic(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_cse(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
+   nir_validate_shader(b.shader, "after rgba32 edge cases");
+
+   for (uint32_t elements : {0u, 1u, 2u, 4u, 37u}) {
+      for (uint32_t idx : {0u, 1u, 2u, 35u, 36u, UINT32_MAX - 1u, UINT32_MAX}) {
+         BufferGraphEvaluator eval;
+         eval.index = idx;
+         eval.elements = elements;
+         eval.tail = 2;
+         eval.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+         eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+
+         auto expect_fetch = [&](uint32_t coord) {
+            std::array<uint32_t, 4> out = {};
+            if (coord < elements) {
+               uint64_t word = uint64_t(coord) * 4u;
+               for (unsigned c = 0; c < 4; ++c)
+                  out[c] = BufferGraphEvaluator::raw_word(word + c);
+            }
+            return out;
+         };
+
+         auto e0 = expect_fetch(idx + 1u);
+         auto e1 = expect_fetch(idx + 2u);
+         uint32_t d = e1[0] & 15u;
+         auto e2 = expect_fetch(d);
+         auto e3 = expect_fetch(d ^ 3u);
+
+         ASSERT_EQ(eval.outputs.size(), 4u);
+         for (unsigned c = 0; c < 4; ++c) {
+            EXPECT_EQ(eval.outputs[0][c], e0[c]);
+            EXPECT_EQ(eval.outputs[1][c], e1[c]);
+            EXPECT_EQ(eval.outputs[2][c], e2[c]);
+            EXPECT_EQ(eval.outputs[3][c], e3[c]);
+         }
+      }
+   }
+   ralloc_free(b.shader);
 }

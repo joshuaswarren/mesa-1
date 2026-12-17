@@ -18,6 +18,7 @@
 #include "agx_pack.h"
 #include "agx_usc.h"
 #include "agx_uvs.h"
+#include "agx_vdm_mesh_core.h"
 #include "agx_vdm_state_update_core.h"
 
 #include "hk_device.h"
@@ -180,6 +181,8 @@ struct hk_shader_info {
          bool a2c_in_main;
          /* Fragment shader reads gl_Layer (VARYING_SLOT_LAYER or LAYER_ID). */
          bool reads_layer;
+         /* Slots of the PerVertexKHR inputs the fragment shader reads. */
+         uint64_t per_vertex_inputs;
          /* Fragment shader declares or reads any subpass input attachment. */
          bool has_input_attachments;
       } fs;
@@ -195,6 +198,8 @@ struct hk_shader_info {
 
       struct poly_gs_info gs;
 
+      /* Compute only. Scheduling estimate, never a packing bound. */
+      uint16_t sibling_loop_ops;
 
 
       /* Used to initialize the union for other stages */
@@ -268,8 +273,13 @@ struct hk_shader_info {
    bool agx3_combined_sampler_valid;
    bool agx3_uses_root;
    bool agx3_gen1_fragment_rq;
+   /* Lowered to compact 88 B/thread Profile 1 SCS (0x0058000060010070). */
+   bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
+   /* An AGX import (hk_agx_import.c): complete code, into which no prolog
+    * or epilog is spliced. It serializes as its record. */
+   bool agx_import;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
     * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
    uint64_t agx3_dynbuf_reads;
@@ -416,6 +426,11 @@ struct hk_shader {
     * A fragment shader compiled without this mesh shader reads its
     * per-primitive inputs through hk_mesh_fs_twin(). */
    uint8_t g17p_mesh_primitive_comps[64];
+   /* G17P mesh: 32-bit words of each user slot that the mesh shader stores
+    * per vertex for PerVertexKHR fragment inputs (zero: none), serialized
+    * after the record words. A mesh shader compiled without its fragment
+    * shader stores them in its hk_mesh_per_vertex_twin(). */
+   uint8_t g17p_mesh_vertex_comps[64];
    struct agx_fragment_face_2_packed frag_face;
    struct agx_counts_packed counts;
 
@@ -432,6 +447,8 @@ struct hk_shader {
 
    const void *code_ptr;
    uint32_t code_size;
+   /* The import's recipe, link and record when info.agx_import. */
+   struct hk_agx_import_data *agx_import;
    bool code_is_bo_mapped;
 
    const void *data_ptr;
@@ -749,6 +766,16 @@ struct hk_api_shader {
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
 
+   /* Non-NULL for a Gen4/Gen4_HAL200 shader compiled without sampler min/max
+    * emulation because the device had created no non-point MIN/MAX sampler yet:
+    * what its emulating twin compiles from, and the twin once built
+    * (hk_minmax_twin). */
+   struct hk_border_source *minmax_source;
+
+   /* Compiled with software sampler min/max lowering that a device without a
+    * non-point MIN/MAX sampler would have left out (serialized; refused there). */
+   bool minmax_emulating;
+
    /* Non-NULL for a shader that still has at least one un-emulated candidate
     * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
     * what its emulating twin compiles from, and the twin once built
@@ -797,6 +824,23 @@ struct hk_api_shader {
     * sparse_bda_source was captured before image-view minLod lowering, so a
     * later sparse_bda twin applies minLod lowering too. */
    bool sparse_bda_deferred_min_lod;
+   bool sparse_bda_deferred_minmax;
+
+   /* Non-NULL for a Gen4-sampler shader compiled without software LOD-bias
+    * lowering because no sampler with mipLodBias != 0.0f had been created yet:
+    * what its biased twin compiles from, and the twin once built
+    * (hk_lod_bias_twin). */
+   struct hk_border_source *lod_bias_source;
+
+   /* Compiled with software LOD-bias lowering that a Gen4-sampler device
+    * without any non-zero mipLodBias sampler would have left out (serialized;
+    * refused there so a cache never hands out a biased binary unneeded). */
+   bool lod_bias_emulating;
+
+   /* In-memory only: set on a lod_bias twin cloned from a shader whose
+    * sparse_bda_source was captured before software LOD-bias lowering, so a
+    * later sparse_bda twin applies LOD-bias lowering too. */
+   bool sparse_bda_deferred_lod_bias;
 
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary
@@ -808,9 +852,16 @@ struct hk_api_shader {
     * gl_ViewportIndex. A mesh shader stores those in per-primitive records
     * whose layout it alone knows, so mesh draws use a twin compiled for that
     * layout from this source (same inputs as a border source); mesh_twins
-    * holds the twins built so far, under mesh_source->lock. */
+    * holds the twins built so far, under mesh_source->lock.
+    *
+    * Also non-NULL for a G17P mesh shader or a geometry shader compiled
+    * without its fragment shader. Its twin (hk_per_vertex_twin()) also
+    * stores the values that a fragment shader's PerVertexKHR inputs read. */
    struct hk_border_source *mesh_source;
    struct hk_mesh_fs_twin *mesh_twins;
+
+   /* That twin of a mesh or geometry shader, or its own minLod twin. */
+   bool per_vertex_twin;
 
    /* Non-NULL for a fragment shader whose depth/stencil feedback loop is only
     * known at draw time: what its zs_self_dep twin compiles from. */
@@ -857,6 +908,11 @@ nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,
                                      struct hk_api_shader *obj);
 
+/* The sampler min/max-emulating twin of a Gen4/Gen4_HAL200 shader with a
+ * minmax source, built on first use. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_minmax_twin(struct hk_device *dev,
+                                     struct hk_api_shader *obj);
+
 static inline bool
 hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
                                           uint32_t dev_min_lod_mask)
@@ -897,6 +953,12 @@ struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
 struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
                                          struct hk_api_shader *obj);
 
+/* The software-LOD-bias-emulating twin of a Gen4-sampler shader with a
+ * lod_bias source, built on first use once a non-zero mipLodBias sampler
+ * exists. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
+                                       struct hk_api_shader *obj);
+
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it
  * cannot be built. */
@@ -909,6 +971,12 @@ struct hk_api_shader *hk_fbl_twin(struct hk_device *dev,
 VkResult hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
                          const struct hk_shader *mesh,
                          struct hk_api_shader **out);
+
+/* The twin of a G17P mesh shader or a geometry shader with a mesh source that
+ * also stores the values PerVertexKHR fragment inputs read, built on first
+ * use. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_per_vertex_twin(struct hk_device *dev,
+                                         struct hk_api_shader *obj);
 
 /* Make the `samples` variant of a dynamic-sample-count G17P fragment shader
  * available to hk_fs_variant(). Thread-safe; a no-op for other shaders. */
@@ -1347,6 +1415,19 @@ hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
    return agx3_native_cprog_qualified(info);
 }
 
+/* The VDM mesh state template for a mesh shader's constant program: its
+ * thread-invariant frame holds the TPS inputs and any spills above them.
+ * Compile-time admission and draw-time state both use this. */
+static inline bool
+hk_g17p_mesh_cprog_template(const struct agx_shader_info *info,
+                            uint32_t *raw_mesh_template)
+{
+   return agx_vdm_mesh_ti_template(
+      MAX2((uint32_t)info->agx3_preamble_inputs.storage_bytes,
+           info->preamble_scratch_size),
+      raw_mesh_template);
+}
+
 /* Whether a compiled compute shader's constant program (preamble) satisfies
  * the CDM launch contract on G17P or M5. Shared between compile-time fallback
  * (hk_compile_nir()) and record-time validation
@@ -1507,8 +1588,16 @@ hk_ubo_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
 static inline bool
 hk_ssbo_addr_has_map(enum agx_chip chip)
 {
-   return agx_chip_g17p_or_m5(chip) ||
+   return agx_chip_always_sparse_map(chip) ||
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+/* hk_ssbo_addr_has_map() for a device: other chips carry the map slot where
+ * unbound sparse pages are left unmapped (agx_sparse_unmapped_alias()). */
+static inline bool
+hk_device_ssbo_addr_has_map(const struct agx_device *dev)
+{
+   return hk_ssbo_addr_has_map(dev->chip) || agx_sparse_unmapped_alias(dev);
 }
 
 static inline bool
@@ -1521,10 +1610,37 @@ hk_cmat_robust_ssbo(bool feature_enabled,
            rs->null_storage_buffer_descriptor);
 }
 
+/* Whether an FP16xFP16 cooperative matrix of dimension `size` executes with a
+ * native FP16 accumulator in agx_nir_lower_cmat().
+ *
+ * AGX2 uses simd_matrix_fmadd16 (8x8), while AGX3B, AGX3C, and AGX3D use
+ * native f16matmad8x8 (and tile four 8x8 products for 16x16 when GEMM16 is
+ * absent).  Hardware 16x16 GEMM accumulates only in f32: widening f16
+ * accumulators to f32 and rounding back on every multiply-add adds exact
+ * conversion overhead per K-step, so only advertise native f16 accumulation. */
+static inline bool
+hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
+                             unsigned size)
+{
+   const bool native_f16_accum8 = enc == AGX_ISA_ENCODING_AGX2 ||
+                                  enc == AGX_ISA_ENCODING_AGX3B ||
+                                  enc == AGX_ISA_ENCODING_AGX3C ||
+                                  enc == AGX_ISA_ENCODING_AGX3D;
+   return native_f16_accum8 && (size == 8 || !gemm16);
+}
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
-                      bool null_descriptor, bool map_metadata)
+                      bool null_descriptor, bool map_metadata,
+                      bool shader_64bit_indexing)
 {
+   if (shader_64bit_indexing) {
+      if (null_descriptor ||
+          robustness != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+         return nir_address_format_64bit_bounded_global_64bit_offset;
+      return nir_address_format_64bit_global_64bit_offset;
+   }
+
    /* A null buffer descriptor has a zero range.  Preserve that range through
     * explicit-I/O lowering even when ordinary robustness is disabled so null
     * loads return zero and null stores are discarded before touching the
@@ -1699,6 +1815,15 @@ struct blob_reader;
 
 void hk_shader_serialize(struct vk_device *vk_dev,
                          const struct hk_shader *shader, struct blob *blob);
+/* Shader creation steps the AGX import shares. */
+extern const struct vk_shader_ops hk_shader_ops;
+struct hk_agx3_g17p_vertex_compile_info;
+VkResult hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage);
+VkResult hk_upload_shader(struct hk_device *dev, struct hk_shader *shader);
+void hk_g17p_vertex_compile_info_init(
+   const struct hk_shader *shader, bool constant_program_allowed,
+   struct hk_agx3_g17p_vertex_compile_info *info);
+
 VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                struct hk_shader *shader, bool absent,
                                bool cache_candidate);
