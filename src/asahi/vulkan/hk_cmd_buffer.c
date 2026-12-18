@@ -1332,8 +1332,8 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
        * grounded CDM stream link, so skip any merge that would need one. */
       const bool g18_merge_ok =
          !g18 ||
-         (last && last->stats.cmds <= HK_G18_BATCH_LAUNCHES &&
-          cs->stats.cmds <= HK_G18_BATCH_LAUNCHES - last->stats.cmds &&
+         (last && last->stats.cmds <= hk_g18_batch_launches() &&
+          cs->stats.cmds <= hk_g18_batch_launches() - last->stats.cmds &&
           !last->stream_linked && !cs->stream_linked &&
           hk_cs_space_fits((uint8_t *)last->end - (uint8_t *)last->current,
                            (uint8_t *)cs->current - (uint8_t *)cs->start,

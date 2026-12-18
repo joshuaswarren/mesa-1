@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdlib.h>
 #include "util/macros.h"
 
 #include "util/list.h"
@@ -2476,6 +2477,22 @@ hk_cs_invalidate_compute_pair(struct hk_cs *cs)
  * with the G18 admission patch), which ba6b26abb75 put at 1400 launches. */
 static_assert(HK_G18_BATCH_LAUNCHES <= 1400u,
               "G18G CDM stream exceeds the kernel's stream size limit");
+
+/* HK_G18_BATCH overrides the compiled stream cap so turnaround A/B arms run
+ * on one build (R19). Unset keeps HK_G18_BATCH_LAUNCHES; values clamp to
+ * [1,1400]. The initializer writes the same value on every thread, so the
+ * unsynchronized cache is benign. */
+static inline uint32_t
+hk_g18_batch_launches(void)
+{
+   static uint32_t cached;
+   if (!cached) {
+      const char *s = getenv("HK_G18_BATCH");
+      const unsigned long v = s ? strtoul(s, NULL, 0) : 0;
+      cached = v ? (uint32_t)MIN2(v, 1400ul) : HK_G18_BATCH_LAUNCHES;
+   }
+   return cached;
+}
 
 /* Combine G18G compute resource requirements across launches in one stream:
  * take the running maximum of every scalar field and keep the local_size of
