@@ -82,3 +82,27 @@ patient-wait diagnostics, not recovery events; every submit completed.
 `cdm_turnaround_vk`, 200 dependent ssbo_touch dispatches at groups=8,
 env-knob build: 16.3 us/disp at 64 -> 7.0 at 256 (57% cut), identical
 buffer digest.
+
+## At-head re-verification (w7C review)
+
+The first ABBA ran on the env-knob build based on 6f9c4c547a8, 236
+commits behind this PR's base (3f330c97708, which itself reorders
+same-queue semaphore waits and rebases in-slice CDM dependencies). The
+same four-site HK_G18_BATCH knob was re-applied on top of the PR head
+code (113d0fb8762, code-identical to 5be91cdb6e7; the intervening amend
+moved the receipt only) and the palindromic ABBA re-run on m6, 6
+legs/arm, same A4 contract:
+
+| arm | legs (tok/s) | median |
+|---|---|---|
+| env 64 | 34.92 36.35 35.71 36.12 36.54 36.08 | 36.10 |
+| env 256 | 40.01 40.60 40.49 41.11 40.62 40.78 | 40.61 |
+| env 512 | 39.93 41.01 40.86 41.11 41.41 40.62 | 40.94 |
+| stock (aurora-7.3.0-6) | 36.01 35.35 35.91 35.54 35.91 36.65 | 35.91 |
+
+256 vs 64 = +12.5% at the head base; min 256 leg (40.01) > max 64 leg
+(36.54), zero overlap. Stock matches the env=64 arm again. ids_probe on
+this build: output-ids sha256 45cae18f27d553b9 for batch 64, 256 and
+512 - the same digest as the old-base run. The 64->256 win reproduces
+on the head's own base; the intervening CDM reorder does not change
+the result.
