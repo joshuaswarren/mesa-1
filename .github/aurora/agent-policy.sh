@@ -314,7 +314,8 @@ pr_text() {
 	done < <(printf '%s\n' "$title" | grep -i -E "$ATTRIB_RE" || true)
 	while IFS= read -r line; do
 		errs+=("AI attribution in the PR body: '$line'. Delete this line.")
-	done < <(printf '%s\n' "$body" | strip_code | grep -i -E "$ATTRIB_RE" || true)
+	done < <(printf '%s\n' "$body" | strip_code | grep -i -E "$ATTRIB_RE" |
+		grep -v -i -E "^[[:space:]>*_-]*assisted-by[[:space:]]*:" || true)
 	if [ -n "${COMMITS_FILE:-}" ] && [ -s "$COMMITS_FILE" ]; then
 		while IFS= read -r line; do
 			errs+=("AI attribution in commit ${line%%: *}: '${line#*: }'. Commits carry the human author and Signed-off-by only: amend it if the branch is yours alone, else recreate the commit without the line on a new branch and open a new PR (never force-push a shared branch).")
