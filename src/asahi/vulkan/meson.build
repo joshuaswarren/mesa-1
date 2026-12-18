@@ -1805,7 +1805,7 @@ if with_tests
   hk_vulkan_mip_blit_attachments = executable(
     'brl-vulkan-mip-blit-attachments',
     files('tests/hk_vulkan_mip_blit_attachments.c'),
-    include_directories : [inc_include],
+    include_directories : [include_directories('.'), inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
