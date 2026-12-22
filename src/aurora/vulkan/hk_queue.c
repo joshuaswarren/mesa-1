@@ -16525,6 +16525,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       if (end < submit->command_buffer_count) {
          seg.signals = NULL;
          seg.signal_count = 0;
+         seg.has_fence_signal = false;
       }
 
       bool seg_untouched = false;

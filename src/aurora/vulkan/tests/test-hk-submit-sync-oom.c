@@ -910,6 +910,89 @@ test_preflight_scratch_oom_preserves_retryable_state(bool use_summary)
           use_summary ? "summary" : "stream-walk");
 }
 
+struct unordered_split_obs {
+   unsigned ioctls;
+   uint32_t cmdbuf_size[8];
+   uint64_t vdm_after;
+   uint64_t cdm_after;
+};
+
+/* A submission split by an unordered start timestamp hands every leading
+ * segment signal_count == 0; the frame-fence flag must be cleared with it
+ * or the count underflows and each such segment pays the signal flush a
+ * fence-only submit must not take. The fence-only and signal-free shapes
+ * of the same split must therefore submit the identical command stream. */
+static struct unordered_split_obs
+run_unordered_split_case(bool fence_only)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, 0);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb[4];
+   struct hk_cs cs[4];
+   static uint8_t cdm_buf[4096];
+   init_packable_cdm_cmd(&f.dev, &pool, &cb[0], &cs[0], cdm_buf,
+                         sizeof(cdm_buf));
+   init_vdm_cmd(&f.dev, &pool, &cb[1], &cs[1], false);
+   init_vdm_cmd(&f.dev, &pool, &cb[2], &cs[2], false);
+   cb[2].sync.has_unordered_start_ts = true;
+   init_vdm_cmd(&f.dev, &pool, &cb[3], &cs[3], false);
+   for (unsigned i = 0; i < 4; i++)
+      hk_cmd_buffer_finalize_submit_flags(&cb[i]);
+
+   static struct vk_drm_syncobj fence_syncobj;
+   static struct vk_sync_signal fence_signal;
+   memset(&fence_syncobj, 0, sizeof(fence_syncobj));
+   fence_syncobj.base.type = &fake_syncobj_type;
+   fence_syncobj.syncobj = 400;
+   fence_signal = (struct vk_sync_signal){
+      .sync = &fence_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+
+   struct vk_command_buffer *cmds[4] = {&cb[0].vk, &cb[1].vk, &cb[2].vk,
+                                        &cb[3].vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 4,
+      .command_buffers = cmds,
+      .signal_count = fence_only ? 1 : 0,
+      .signals = fence_only ? &fence_signal : NULL,
+      .has_fence_signal = fence_only,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+
+   struct unordered_split_obs obs = {
+      .ioctls = recorded_count,
+      .vdm_after = f.queue->sync.submitted[HK_SYNC_VDM],
+      .cdm_after = f.queue->sync.submitted[HK_SYNC_CDM],
+   };
+   CHECK(obs.ioctls <= ARRAY_SIZE(obs.cmdbuf_size));
+   for (unsigned i = 0; i < obs.ioctls; i++)
+      obs.cmdbuf_size[i] = recorded[i].cmdbuf_size;
+
+   for (unsigned i = 0; i < 4; i++)
+      vk_object_base_finish(&cb[i].vk.base);
+   fixture_finish(&f);
+   return obs;
+}
+
+static void
+test_unordered_split_fence_only_submit(void)
+{
+   const struct unordered_split_obs fenced = run_unordered_split_case(true);
+   const struct unordered_split_obs plain = run_unordered_split_case(false);
+
+   CHECK(fenced.ioctls == 2);
+   CHECK(plain.ioctls == fenced.ioctls);
+   for (unsigned i = 0; i < fenced.ioctls; i++)
+      CHECK(fenced.cmdbuf_size[i] == plain.cmdbuf_size[i]);
+   CHECK(fenced.vdm_after == plain.vdm_after);
+   CHECK(fenced.cdm_after == plain.cdm_after);
+   printf("unordered split fence-only submit: PASS\n");
+}
+
 int
 main(void)
 {
@@ -917,6 +1000,7 @@ main(void)
    test_preflight_scratch_oom_preserves_retryable_state(false);
    test_preflight_scratch_oom_preserves_retryable_state(true);
    test_submit_refusal_restores_sync_state();
+   test_unordered_split_fence_only_submit();
 
    /* 1. Legacy split (G16G defers no host flush): chunk 0 (in only ->
     *    save/restore out[0]), chunk 1 (neither in nor out -> pending only),
