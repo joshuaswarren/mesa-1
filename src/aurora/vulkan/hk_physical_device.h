@@ -85,7 +85,9 @@ struct hk_physical_device {
    // TODO: add mapable VRAM heap if possible
    struct hk_heap_usage *heap_usage;
    struct hk_memory_heap mem_heaps[3];
-   VkMemoryType mem_types[3];
+   /* cached weights type + two host-visible types + the optional
+    * device_local_only_memory_type drirc type */
+   VkMemoryType mem_types[4];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
 

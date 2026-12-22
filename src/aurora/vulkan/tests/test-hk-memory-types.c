@@ -74,9 +74,36 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    vk_object_base_finish(&dev.vk.base);
 }
 
+/* The production order on a cached-bind kernel with the RDR2 drirc option:
+ * the pure DEVICE_LOCAL cached-weights type registers first, then
+ * hk_init_memory_types() appends the two host-visible types and the
+ * device-local-only type — four entries, one past the old bound. */
+static void
+test_cached_and_device_local_only(void)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev = {0};
+   pdev.vk.instance = &instance.vk;
+   instance.drirc.misc.device_local_only_memory_type = true;
+
+   pdev.mem_types[0] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = 0,
+   };
+   pdev.mem_type_count = 1;
+   pdev.cached_weights_type = 0;
+   pdev.has_cached_weights_type = true;
+
+   hk_init_memory_types(&pdev, 0);
+   assert(pdev.mem_type_count == 4);
+   assert(pdev.mem_types[3].propertyFlags ==
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+}
+
 int
 main(void)
 {
+   test_cached_and_device_local_only();
    /* Verify the executable="RDR2.exe" split in a fresh process before
     * xmlconfig caches execname for the parent test binary. */
    pid_t pid = fork();
