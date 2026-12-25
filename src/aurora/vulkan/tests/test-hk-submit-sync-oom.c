@@ -828,6 +828,79 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
    printf("split submit sync reuse (%s): PASS\n", name);
 }
 
+/* A fence-only submission that must split on an unordered start timestamp:
+ * only the last segment carries signals[], so has_fence_signal must clear
+ * with signal_count on earlier segments. If it stays set, signal_count -
+ * has_fence_signal underflows and every earlier segment takes the
+ * user-signal host flush a fence-only submit must not pay. */
+static void
+test_split_fence_signal_no_flush(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                   DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   CHECK(hk_cdm_host_flush_needed(&f.dev));
+   /* One ioctl per command so a spurious host flush shows up as an extra
+    * recorded submit. */
+   f.dev.submit_batch_size = 1;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb[2];
+   struct hk_cs cs[2];
+   init_vdm_cmd(&f.dev, &pool, &cb[0], &cs[0], false);
+   init_vdm_cmd(&f.dev, &pool, &cb[1], &cs[1], false);
+   /* The later command buffer holds the unordered start timestamp, so
+    * queue_submit() submits one segment per command buffer. */
+   cb[1].sync.has_unordered_start_ts = true;
+
+   /* Only the frame fence rides signals[] — no user semaphores. */
+   struct vk_drm_syncobj fence_syncobj;
+   memset(&fence_syncobj, 0, sizeof(fence_syncobj));
+   fence_syncobj.base.type = &fake_syncobj_type;
+   fence_syncobj.syncobj = 300;
+   struct vk_sync_signal signals[1] = {{
+      .sync = &fence_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   }};
+
+   struct vk_command_buffer *cmds[2] = {&cb[0].vk, &cb[1].vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 2,
+      .command_buffers = cmds,
+      .signal_count = 1,
+      .signals = signals,
+      .has_fence_signal = true,
+   };
+
+   VkResult res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
+   CHECK(res == VK_SUCCESS);
+   CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+
+   /* 2 segments x 1 command = 2 ioctls; the underflow appended the
+    * user-signal flush on the first segment and recorded a third. */
+   CHECK(recorded_count == 2);
+
+   /* The fence signal only orders host-side waits: no segment carries it
+    * as a kernel out-sync. It is published by a transfer after the last
+    * segment's ioctl. */
+   for (unsigned c = 0; c < recorded_count; ++c)
+      for (unsigned i = 0; i < recorded[c].out_sync_count; ++i)
+         CHECK(recorded[c].syncs[i].handle != 300);
+   bool saw_fence = false;
+   for (unsigned i = 0; i < recorded_transfer_count; ++i)
+      if (recorded_transfers[i].dst_handle == 300)
+         saw_fence = true;
+   CHECK(saw_fence);
+
+   for (unsigned i = 0; i < 2; i++)
+      vk_object_base_finish(&cb[i].vk.base);
+   fixture_finish(&f);
+   printf("split fence-only submit: no user-signal flush: PASS\n");
+}
+
 static void
 test_submit_refusal_restores_sync_state(void)
 {
@@ -2122,6 +2195,7 @@ main(void)
    run_h1_cross_submission_case(true);
    test_h1_sibling_queue_interaction();
    test_h2_sparse_multibatch_fence_ordering();
+   test_split_fence_signal_no_flush();
 
    /* 1. Legacy split (G16G defers no host flush): chunk 0 (in only ->
     *    save/restore out[0]), chunk 1 (neither in nor out -> pending only),
