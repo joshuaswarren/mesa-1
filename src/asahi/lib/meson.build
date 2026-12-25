@@ -74,6 +74,7 @@ if with_tests
     executable(
       'libasahi_tests',
       files(
+        'tests/test-drm-name.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
         'tests/test-va-layout.cpp',

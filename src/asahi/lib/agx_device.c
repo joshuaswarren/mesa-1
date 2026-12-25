@@ -6,6 +6,7 @@
  */
 
 #include "agx_device.h"
+#include "agx_drm_name.h"
 #include <inttypes.h>
 #include "clc/asahi_clc.h"
 #include "drm-uapi/asahi_drm.h"
@@ -516,10 +517,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
          return NULL;
       }
 
-      if (!strcmp(version->name, "asahi")) {
+      if (agx_drm_name_is_native(version->name)) {
          dev->is_virtio = false;
          dev->ops = agx_device_drm_ops;
-      } else if (!strcmp(version->name, "virtio_gpu")) {
+      } else if (agx_drm_name_is_virtio(version->name)) {
          dev->is_virtio = true;
          if (!agx_virtio_open_device(dev)) {
             fprintf(
