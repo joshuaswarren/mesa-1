@@ -16525,6 +16525,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       if (end < submit->command_buffer_count) {
          seg.signals = NULL;
          seg.signal_count = 0;
+         /* The fence signal only rides the last segment's signals[], so the
+          * flag must clear with it or signal_count - has_fence_signal
+          * underflows and every earlier segment takes the user-signal
+          * flush. */
+         seg.has_fence_signal = false;
       }
 
       bool seg_untouched = false;
