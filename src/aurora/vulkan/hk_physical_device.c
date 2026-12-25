@@ -2541,7 +2541,11 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
       .heapIndex = sysmem_heap_idx,
    };
 
-   if (instance->drirc.misc.device_local_only_memory_type) {
+   /* The cached DEVICE_LOCAL type already registers this exact type (same
+    * flags, same heap), so appending a duplicate would both overflow
+    * mem_types[3] and put a strict subset after its supersets. */
+   if (instance->drirc.misc.device_local_only_memory_type &&
+       !pdev->has_cached_weights_type) {
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = sysmem_heap_idx,
