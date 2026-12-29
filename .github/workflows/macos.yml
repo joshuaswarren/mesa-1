@@ -9,7 +9,7 @@ jobs:
     strategy:
       matrix:
         glx_option: ['dri', 'xlib']
-    runs-on: macos-11
+    runs-on: macos-15-intel
     env:
       GALLIUM_DUMP_CPU: true
       MESON_EXEC: /Users/runner/Library/Python/3.11/bin/meson
@@ -42,7 +42,7 @@ jobs:
         [binaries]
         llvm-config = '/usr/local/opt/llvm/bin/llvm-config'
         EOL
-        $MESON_EXEC . build --native-file=native_config -Dmoltenvk-dir=$(brew --prefix molten-vk) -Dbuild-tests=true -Dgallium-drivers=swrast,zink -Dglx=${{ matrix.glx_option }}
+        $MESON_EXEC . build --native-file=native_config -Dmoltenvk-dir=$(brew --prefix molten-vk) -Dbuild-tests=true -Dgallium-drivers=llvmpipe,zink -Dglx=${{ matrix.glx_option }}
     - name: Build
       run: $MESON_EXEC compile -C build
     - name: Test
