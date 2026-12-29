@@ -10,9 +10,16 @@ jobs:
       matrix:
         glx_option: ['dri', 'xlib']
     runs-on: macos-15-intel
+    timeout-minutes: 60
     env:
       GALLIUM_DUMP_CPU: true
       MESON_EXEC: /Users/runner/Library/Python/3.12/bin/meson
+      # brew update and upgrade sweeps on the intel image stall for hours
+      # (both legs sat in Install Dependencies ~5h on 2026-12-29); the
+      # runner image already carries these formulae.
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -33,8 +40,7 @@ jobs:
         brew "python@3.12"
         EOL
 
-        brew update
-        brew bundle --verbose
+        brew bundle --verbose --no-upgrade
     - name: Install Mako and meson
       run: python3.12 -m pip install --user mako meson
     - name: Configure
