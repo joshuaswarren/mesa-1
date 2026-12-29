@@ -42,7 +42,10 @@ jobs:
 
         brew bundle --verbose --no-upgrade
     - name: Install Mako and meson
-      run: python3.12 -m pip install --user mako meson
+      run: |
+        python3.12 -m venv meson-env
+        ./meson-env/bin/pip install mako meson
+        echo "MESON_EXEC=$PWD/meson-env/bin/meson" >> "$GITHUB_ENV"
     - name: Configure
       run: |
         cat > native_config <<EOL
