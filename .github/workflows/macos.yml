@@ -9,14 +9,14 @@ jobs:
     strategy:
       matrix:
         glx_option: ['dri', 'xlib']
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       GALLIUM_DUMP_CPU: true
       MESON_EXEC: /Users/runner/Library/Python/3.12/bin/meson
-      # brew update and upgrade sweeps on the intel image stall for hours
-      # (both legs sat in Install Dependencies ~5h on 2026-12-29); the
-      # runner image already carries these formulae.
+      # Homebrew no longer builds bottles for x86_64 macOS, so llvm on
+      # macos-15-intel compiled from source past the 60m timeout. macos-15
+      # (arm64) pours everything. Keep the anti-stall pins anyway.
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_UPGRADE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
@@ -47,7 +47,7 @@ jobs:
       run: |
         cat > native_config <<EOL
         [binaries]
-        llvm-config = '/usr/local/opt/llvm/bin/llvm-config'
+        llvm-config = '$(brew --prefix llvm)/bin/llvm-config'
         EOL
         $MESON_EXEC . build --native-file=native_config -Dmoltenvk-dir=$(brew --prefix molten-vk) -Dbuild-tests=true -Dgallium-drivers=llvmpipe,zink -Dglx=${{ matrix.glx_option }}
     - name: Build
