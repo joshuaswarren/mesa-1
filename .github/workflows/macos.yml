@@ -44,7 +44,8 @@ jobs:
     - name: Install Mako and meson
       run: |
         python3.12 -m venv meson-env
-        ./meson-env/bin/pip install mako meson
+        ./meson-env/bin/pip install mako meson packaging
+        echo "$PWD/meson-env/bin" >> "$GITHUB_PATH"
         echo "MESON_EXEC=$PWD/meson-env/bin/meson" >> "$GITHUB_ENV"
     - name: Configure
       run: |
