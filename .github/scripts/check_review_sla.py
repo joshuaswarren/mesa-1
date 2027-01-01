@@ -30,6 +30,8 @@ from typing import Any
 API_ROOT = "https://api.github.com"
 PER_PAGE = 100
 DEFAULT_SLA_HOURS = 24.0
+DEFAULT_STATUS_CONTEXT = "review-sla"
+MAX_STATUS_DESCRIPTION_LEN = 140
 HTTP_TIMEOUT_S = 30
 
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -96,6 +98,15 @@ def validate_sla_hours(raw: Any) -> float:
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"sla_hours must be positive and finite, got {raw!r}")
     return val
+
+
+def validate_status_context(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"status context must be a non-empty string, got {raw!r}")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 100 or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"invalid status context: {raw!r}")
+    return cleaned
 
 
 def parse_iso_utc(raw: Any) -> float:
@@ -411,6 +422,39 @@ def format_step_summary(results: list[SlaResult], *, sla_hours: float, repo: str
     return header + status_line + "\n".join(rows) + "\n"
 
 
+def build_commit_status(
+    result: SlaResult,
+    *,
+    context: str = DEFAULT_STATUS_CONTEXT,
+    target_url: str = "",
+) -> dict[str, str]:
+    """Pure mapping from one PR's SLA result to a GitHub commit status payload."""
+    ctx = validate_status_context(context)
+    sla_label = _format_sla(result.sla_hours)
+    state = "success" if result.passed else "failure"
+    if result.status == "draft":
+        description = f"Draft PR (exempt from {sla_label} review SLA)"
+    elif result.status == "reviewed":
+        description = f"Reviewed on head SHA ({sla_label} review SLA met)"
+    elif result.status == "within_sla":
+        description = f"Within {sla_label} review SLA (waiting since {result.wait_since})"
+    elif result.status == "breached":
+        description = f"Past {sla_label} review SLA (waiting since {result.wait_since})"
+    else:
+        raise ValueError(f"unexpected SLA status: {result.status!r}")
+    payload = {
+        "state": state,
+        "context": ctx,
+        "description": description[:MAX_STATUS_DESCRIPTION_LEN],
+    }
+    url = target_url.strip()
+    if url:
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise ValueError(f"invalid target_url: {target_url!r}")
+        payload["target_url"] = url
+    return payload
+
+
 def _next_link(header_value: str | None) -> str | None:
     if not header_value:
         return None
@@ -439,6 +483,92 @@ def http_get_json(url: str, token: str) -> tuple[int, Any, str | None]:
         return err.code, {}, None
     except urllib.error.URLError as err:
         raise ApiError(f"{url}: network error: {err}") from err
+
+
+def http_post_json(url: str, token: str, payload: dict[str, Any]) -> tuple[int, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+            try:
+                body = json.loads(resp.read())
+            except json.JSONDecodeError as exc:
+                raise ApiError(f"{url}: invalid JSON response: {exc}") from exc
+            return resp.status, body
+    except urllib.error.HTTPError as err:
+        return err.code, {}
+    except urllib.error.URLError as err:
+        raise ApiError(f"{url}: network error: {err}") from err
+
+
+def _existing_commit_status(
+    get_json,
+    owner: str,
+    repo: str,
+    sha: str,
+    context: str,
+    *,
+    api_root: str,
+) -> tuple[str, str] | None:
+    url = f"{api_root.rstrip('/')}/repos/{owner}/{repo}/commits/{sha}/status"
+    status, body, _ = get_json(url)
+    if status != 200 or not isinstance(body, dict):
+        raise ApiError(f"{url}: HTTP {status}, expected a combined status object")
+    for entry in body.get("statuses") or ():
+        if isinstance(entry, dict) and entry.get("context") == context:
+            return str(entry.get("state") or ""), str(entry.get("description") or "")
+    return None
+
+
+def publish_commit_statuses(
+    get_json,
+    post_json,
+    owner: str,
+    repo: str,
+    results: list[SlaResult],
+    *,
+    context: str = DEFAULT_STATUS_CONTEXT,
+    target_url: str = "",
+    api_root: str = API_ROOT,
+) -> list[dict[str, Any]]:
+    ctx = validate_status_context(context)
+    actions: list[dict[str, Any]] = []
+    for result in results:
+        if not result.head_sha:
+            raise ApiError(f"PR #{result.number} has no head SHA; cannot publish {ctx!r} status")
+        payload = build_commit_status(result, context=ctx, target_url=target_url)
+        existing = _existing_commit_status(
+            get_json, owner, repo, result.head_sha, ctx, api_root=api_root
+        )
+        if existing == (payload["state"], payload["description"]):
+            actions.append(
+                {
+                    "number": result.number,
+                    "sha": result.head_sha,
+                    "state": payload["state"],
+                    "action": "unchanged",
+                }
+            )
+            continue
+        url = f"{api_root.rstrip('/')}/repos/{owner}/{repo}/statuses/{result.head_sha}"
+        status, body = post_json(url, payload)
+        if status not in (200, 201) or not isinstance(body, dict):
+            raise ApiError(
+                f"{url}: HTTP {status}, failed to publish {ctx!r} status for PR #{result.number}"
+            )
+        actions.append(
+            {
+                "number": result.number,
+                "sha": result.head_sha,
+                "state": payload["state"],
+                "action": "published",
+            }
+        )
+    return actions
 
 
 def fetch_all(get_json, path: str, *, api_root: str = API_ROOT) -> list[Any]:
@@ -548,32 +678,66 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=os.environ.get("GITHUB_STEP_SUMMARY", ""),
         help="Optional Markdown summary destination",
     )
+    parser.add_argument(
+        "--publish-status",
+        action="store_true",
+        help="Publish a per-PR GitHub commit status check on each open PR head SHA",
+    )
+    parser.add_argument(
+        "--status-context",
+        default=DEFAULT_STATUS_CONTEXT,
+        help="GitHub commit status context name (default: review-sla)",
+    )
+    parser.add_argument(
+        "--target-url",
+        default="",
+        help="Optional details URL attached to published commit statuses",
+    )
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None, get_json=None) -> int:
+def main(argv: list[str] | None = None, get_json=None, post_json=None) -> int:
     try:
         args = _parse_args(argv)
         sla_hours = validate_sla_hours(args.sla_hours)
+        status_context = validate_status_context(args.status_context)
         now = parse_iso_utc(args.now) if args.now else time.time()
         api_root = os.environ.get("GITHUB_API_URL", API_ROOT)
 
         if args.fixture:
+            if args.publish_status:
+                raise ValueError("--publish-status cannot be used with --fixture")
             label = args.repo or Path(args.fixture).name
             entries = load_fixture_entries(args.fixture)
+            owner = repo = ""
         else:
             owner, repo = validate_repo(args.repo)
             label = f"{owner}/{repo}"
-            if get_json is None:
+            token = ""
+            if get_json is None or (args.publish_status and post_json is None):
                 token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
                 if not token:
                     raise ValueError("GITHUB_TOKEN (or GH_TOKEN) is required for live checks")
+            if get_json is None:
                 get_json = lambda url: http_get_json(url, token)
+            if args.publish_status and post_json is None:
+                post_json = lambda url, payload: http_post_json(url, token, payload)
             entries = fetch_open_pr_entries(
                 get_json, owner, repo, sla_hours=sla_hours, now=now, api_root=api_root
             )
 
         results = evaluate_open_prs(entries, sla_hours=sla_hours, now=now)
+        if args.publish_status:
+            publish_commit_statuses(
+                get_json,
+                post_json,
+                owner,
+                repo,
+                results,
+                context=status_context,
+                target_url=args.target_url,
+                api_root=api_root,
+            )
         passed, report = format_report(results, sla_hours=sla_hours)
         print(report)
 

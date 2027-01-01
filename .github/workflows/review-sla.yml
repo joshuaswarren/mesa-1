@@ -1,7 +1,9 @@
 name: Review SLA
 
-# Fails pull requests when any open non-draft PR in this repository has
-# breached its review SLA (default 24h; override via vars.REVIEW_SLA_HOURS).
+# Publishes a per-PR 'review-sla' commit status check (pass/fail based on
+# whether each PR is past its review SLA) and fails the gate job when any open
+# non-draft PR in this repository has breached its review SLA (default 24h;
+# override via vars.REVIEW_SLA_HOURS).
 
 on:
   pull_request:
@@ -29,14 +31,15 @@ permissions:
   contents: read
   pull-requests: read
   issues: read
+  statuses: write
 
 jobs:
-  review-sla:
-    name: review-sla
+  review-sla-gate:
+    name: review-sla-gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
           sparse-checkout: .github
@@ -46,15 +49,19 @@ jobs:
       - name: Run review SLA unit and simulation tests
         run: python3 -m unittest discover -s .github/scripts -p 'test_check_review_sla.py' -v
 
-      - name: Check open PR review SLAs
+      - name: Check open PR review SLAs and publish review-sla status
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REVIEW_SLA_HOURS: ${{ inputs.sla_hours || vars.REVIEW_SLA_HOURS || '24' }}
           SIMULATE_NOW: ${{ inputs.simulate_now || '' }}
+          CAN_PUBLISH_STATUS: ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -euo pipefail
           args=(--repo "$GITHUB_REPOSITORY" --sla-hours "$REVIEW_SLA_HOURS")
           if [ -n "$SIMULATE_NOW" ]; then
             args+=(--now "$SIMULATE_NOW")
+          fi
+          if [ "$CAN_PUBLISH_STATUS" = "true" ] && [ -z "$SIMULATE_NOW" ]; then
+            args+=(--publish-status --status-context review-sla --target-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
           fi
           python3 .github/scripts/check_review_sla.py "${args[@]}"
