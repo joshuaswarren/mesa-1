@@ -1,0 +1,60 @@
+name: Review SLA
+
+# Fails pull requests when any open non-draft PR in this repository has
+# breached its review SLA (default 24h; override via vars.REVIEW_SLA_HOURS).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      sla_hours:
+        description: 'Review SLA window in hours (default: 24)'
+        required: false
+        type: string
+      simulate_now:
+        description: 'Optional ISO-8601 UTC timestamp to simulate a future check time'
+        required: false
+        type: string
+
+concurrency:
+  group: review-sla-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  review-sla:
+    name: review-sla
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Run review SLA unit and simulation tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_check_review_sla.py' -v
+
+      - name: Check open PR review SLAs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REVIEW_SLA_HOURS: ${{ inputs.sla_hours || vars.REVIEW_SLA_HOURS || '24' }}
+          SIMULATE_NOW: ${{ inputs.simulate_now || '' }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --sla-hours "$REVIEW_SLA_HOURS")
+          if [ -n "$SIMULATE_NOW" ]; then
+            args+=(--now "$SIMULATE_NOW")
+          fi
+          python3 .github/scripts/check_review_sla.py "${args[@]}"
