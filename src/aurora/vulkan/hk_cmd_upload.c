@@ -850,12 +850,22 @@ hk_cmd_upload_group_count(struct hk_cmd_buffer *cmd,
               entry->z == group_count.z))
       return entry->addr;
 
+   /* The upload stays immutable until reset. Keep one evicted entry so two
+    * grids that hash to the same slot can both hit without swapping entries. */
+   struct hk_group_count_cache_entry *victim = &cmd->group_count_cache_victim;
+   if (entry->valid && victim->valid && victim->x == group_count.x &&
+       victim->y == group_count.y && victim->z == group_count.z)
+      return victim->addr;
+
    const uint64_t addr =
       hk_pool_upload(cmd, &group_count, sizeof(group_count), 8);
    if (!addr) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return 0;
    }
+
+   if (entry->valid)
+      *victim = *entry;
 
    entry->x = group_count.x;
    entry->y = group_count.y;

@@ -2618,11 +2618,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    }
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
-   if (cmd->used_group_count_cache) {
-      for (unsigned i = 0; i < ARRAY_SIZE(cmd->group_count_cache); ++i)
-         cmd->group_count_cache[i].valid = 0;
-      cmd->used_group_count_cache = false;
-   }
+   hk_cmd_reset_group_count_cache(cmd);
    if (cmd->used_draw_params_cache) {
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->draw_params_cache); ++i)
          cmd->draw_params_cache[i].valid = 0;

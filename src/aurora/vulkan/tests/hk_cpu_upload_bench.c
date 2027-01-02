@@ -50,11 +50,7 @@ static void
 reset(struct fixture *f)
 {
    memset(&f->cmd.state, 0, sizeof(f->cmd.state));
-   if (f->cmd.used_group_count_cache) {
-      for (unsigned i = 0; i < ARRAY_SIZE(f->cmd.group_count_cache); ++i)
-         f->cmd.group_count_cache[i].valid = 0;
-      f->cmd.used_group_count_cache = false;
-   }
+   hk_cmd_reset_group_count_cache(&f->cmd);
    if (f->cmd.used_draw_params_cache) {
       for (unsigned i = 0; i < ARRAY_SIZE(f->cmd.draw_params_cache); ++i)
          f->cmd.draw_params_cache[i].valid = 0;
@@ -1290,6 +1286,42 @@ reuse_correctness(struct fixture *f)
    CHECK(cmd->uploader.main.offset > 0);
    reset(f);
    CHECK(!cmd->used_group_count_cache);
+}
+
+static void
+group_count_collision_correctness(struct fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   reset(f);
+
+   /* Both grids hash to bucket 7. A direct-mapped cache alone reuploads on
+    * every switch. Filling an unrelated empty bucket must not evict either. */
+   const VkDispatchIndirectCommand a = {2, 1, 1};
+   const VkDispatchIndirectCommand b = {256, 1, 1};
+   const VkDispatchIndirectCommand c = {32, 1, 1};
+   const uint64_t va = hk_cmd_upload_group_count(cmd, a);
+   const uint64_t vb = hk_cmd_upload_group_count(cmd, b);
+   const uint64_t vc = hk_cmd_upload_group_count(cmd, c);
+   CHECK(va && vb && vc && va != vb && va != vc && vb != vc);
+
+   const uint32_t used = cmd->uploader.main.offset;
+   for (unsigned i = 0; i < 8; ++i) {
+      CHECK(hk_cmd_upload_group_count(cmd, a) == va);
+      CHECK(hk_cmd_upload_group_count(cmd, b) == vb);
+   }
+   CHECK(cmd->uploader.main.offset == used);
+
+   const uint8_t *map = f->main_map;
+   const uint64_t base = cmd->uploader.main.base;
+   CHECK(memcmp(map + (va - base), &a, sizeof(a)) == 0);
+   CHECK(memcmp(map + (vb - base), &b, sizeof(b)) == 0);
+
+   reset(f);
+   CHECK(hk_cmd_upload_group_count(cmd, b) != 0);
+   const uint32_t after_b = cmd->uploader.main.offset;
+   CHECK(hk_cmd_upload_group_count(cmd, a) != 0);
+   CHECK(cmd->uploader.main.offset > after_b);
+   reset(f);
 }
 
 static void
@@ -5514,6 +5546,7 @@ main(int argc, char **argv)
    dynamic_range_rebind_correctness(f);
    descriptor_rebind_invalidation(f);
    reuse_correctness(f);
+   group_count_collision_correctness(f);
    graphics_launch_replay_correctness(f, batches);
    vertex_input_elision_correctness(f);
    xfer_clean_isolation_correctness(f);

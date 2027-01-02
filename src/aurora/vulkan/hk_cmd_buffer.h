@@ -7595,12 +7595,12 @@ struct hk_cmd_buffer {
    struct util_dynarray render_pack_undef_alias_va;
    struct util_dynarray render_pack_undef_alias_images;
 
-   /* Per-recording compute group-count cache (384 B) lives outside `state` so
-    * empty and graphics-only command buffer resets skip zeroing it. */
+   /* Per-recording compute group-count cache and its last evicted entry.
+    * Keep them outside `state` so unused recordings skip clearing them. */
    struct hk_group_count_cache_entry {
       uint32_t x, y, z, valid;
       uint64_t addr;
-   } group_count_cache[16];
+   } group_count_cache[16], group_count_cache_victim;
    bool used_group_count_cache;
 
    /* Per-recording draw-parameter and draw-ID upload caches, placed outside
@@ -13166,6 +13166,20 @@ uint64_t hk_cmd_upload_constants(struct hk_cmd_buffer *cmd,
                                  mesa_shader_stage stage);
 uint64_t hk_cmd_upload_group_count(struct hk_cmd_buffer *cmd,
                                    VkDispatchIndirectCommand group_count);
+
+static inline void
+hk_cmd_reset_group_count_cache(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->used_group_count_cache)
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cmd->group_count_cache); ++i)
+      cmd->group_count_cache[i].valid = 0;
+
+   cmd->group_count_cache_victim.valid = 0;
+   cmd->used_group_count_cache = false;
+}
+
 void hk_cmd_print_upload_stats(struct hk_cmd_buffer *cmd);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
