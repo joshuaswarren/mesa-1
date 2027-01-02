@@ -7151,6 +7151,11 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
    HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN = BITFIELD_BIT(16),
+   /* Aggregate-only flags set by hk_submit_aggregate_flags(), never stored on
+    * individual command buffers' submit_flags. */
+   HK_CMD_SUBMIT_HAS_MULTI_VDM      = BITFIELD_BIT(17),
+   HK_CMD_SUBMIT_HAS_MULTI_COMPUTE  = BITFIELD_BIT(18),
+   HK_CMD_SUBMIT_HAS_RPACK_LINKED   = BITFIELD_BIT(19),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -7161,7 +7166,9 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
-    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN)
+    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN | \
+    HK_CMD_SUBMIT_HAS_MULTI_VDM | HK_CMD_SUBMIT_HAS_MULTI_COMPUTE |            \
+    HK_CMD_SUBMIT_HAS_RPACK_LINKED)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the

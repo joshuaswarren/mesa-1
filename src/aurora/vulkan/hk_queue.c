@@ -21547,16 +21547,18 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       }
       /* Fallback on scratch OOM or concurrent external-wait race: submit
        * unpacked original recordings. */
-      return queue_submit_recordings(dev, queue, submit, original, 0, rpack_bos,
-                                     rpack_bo_count, &done_cache,
-                                     allow_gpu_waits, untouched, NULL);
+      return queue_submit_recordings(
+         dev, queue, submit, original,
+         submit == original ? submit_flags : 0, rpack_bos, rpack_bo_count,
+         &done_cache, allow_gpu_waits, untouched, NULL);
    }
 
    const uint64_t prev_pt = queue->drm.timeline_value;
    if (!have_runs) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, 0, rpack_bos, rpack_bo_count, &done_cache,
-         allow_gpu_waits, untouched, NULL);
+         dev, queue, submit, original,
+         submit == original ? submit_flags : 0, rpack_bos, rpack_bo_count,
+         &done_cache, allow_gpu_waits, untouched, NULL);
       if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
           queue->drm.timeline_value > prev_pt)
          hk_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
@@ -21679,22 +21681,27 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                         queue->clear_bindings_ready);
    }
 
-   /* Render packing first: it also writes back the tails of command
-    * buffers an earlier submission packed (hk_render_pack_runs()). */
+   /* Render packing first: it requires at least two VDM command buffers to
+    * fuse, unless a command buffer already carries linked tails or rebased
+    * tables from an earlier packed submission (hk_render_pack_runs()). */
    struct vk_queue_submit rendered;
    struct vk_queue_submit *original = submit;
    const bool may_rpack =
-      (submit_flags & HK_CMD_SUBMIT_HAS_VDM) &&
-      (submit->command_buffer_count >= 2 ||
-       (submit->command_buffer_count == 1 &&
-        (((const struct hk_cmd_buffer *)submit->command_buffers[0])
-            ->render_pack.linked != 0 ||
-         ((const struct hk_cmd_buffer *)submit->command_buffers[0])
-            ->render_pack.has_rebased_tables)));
+      submit->command_buffer_count > 0 &&
+      ((submit_flags & HK_CMD_SUBMIT_HAS_RPACK_LINKED) ||
+       ((submit_flags & HK_CMD_SUBMIT_HAS_MULTI_VDM) &&
+        submit->command_buffer_count >= 2 &&
+        !((submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) &&
+          (submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN))) ||
+       (unlikely(dev->frame_anatomy != NULL) &&
+        (submit_flags & HK_CMD_SUBMIT_HAS_VDM) &&
+        submit->command_buffer_count >= 2));
    const bool did_rpack =
       may_rpack && hk_render_pack_runs(dev, queue, submit, &rendered);
-   if (did_rpack)
+   if (did_rpack) {
       submit = &rendered;
+      submit_flags |= HK_CMD_SUBMIT_HAS_MULTI_COMPUTE;
+   }
    struct agx_bo *rpack_bos[2];
    unsigned rpack_bo_count = 0;
    if (queue->rpack.pre_bo) {
@@ -21714,16 +21721,23 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
       hk_lead_ts_detach_submit(dev, queue, submit, &detached);
    if (did_detach) {
       submit = &detached;
-      submit_flags |= HK_CMD_SUBMIT_HAS_COMPUTE;
+      submit_flags |= HK_CMD_SUBMIT_HAS_COMPUTE |
+                      HK_CMD_SUBMIT_HAS_MULTI_COMPUTE;
    }
 
-   /* Fast-path single-CB, graphics-only, and sparse-bind submits before taking
-    * the alias patch rwlock or calling into submit packing (which carries stack
-    * buffers for multi-CB runs and may query sibling syncobjs). */
+   /* Fast-path single-CB, graphics-only, single-compute-CB, and sparse-bind
+    * submits before taking the alias patch rwlock or calling into submit
+    * packing (which carries stack buffers for multi-CB runs and may query
+    * sibling syncobjs). Compute packing requires at least two compute CBs. */
    if (submit->command_buffer_count < 2 ||
        !(submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) ||
+       !(submit_flags & HK_CMD_SUBMIT_HAS_MULTI_COMPUTE) ||
        submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count || !hk_pack_runs_enabled(dev)) {
+      if (unlikely(p_atomic_read(&queue->pack.obs_pending)) &&
+          submit->command_buffer_count >= 2 &&
+          (submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE))
+         hk_pack_obs_retire(dev, queue);
       VkResult result = queue_submit_recordings(
          dev, queue, submit, original,
          did_rpack || did_detach ? 0 : submit_flags,
@@ -22378,7 +22392,17 @@ hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
       const struct hk_cmd_buffer *cmd = (const struct hk_cmd_buffer *)vk_cmd;
       const uint32_t f = cmd->submit_flags;
       if (likely(f & HK_CMD_SUBMIT_FLAGS_VALID)) {
+         const uint32_t prev = agg;
          agg |= f;
+         if (f & HK_CMD_SUBMIT_HAS_VDM) {
+            if (prev & HK_CMD_SUBMIT_HAS_VDM)
+               agg |= HK_CMD_SUBMIT_HAS_MULTI_VDM;
+            if (unlikely(cmd->render_pack.linked != 0 ||
+                         cmd->render_pack.has_rebased_tables))
+               agg |= HK_CMD_SUBMIT_HAS_RPACK_LINKED;
+         }
+         if ((prev & f) & HK_CMD_SUBMIT_HAS_COMPUTE)
+            agg |= HK_CMD_SUBMIT_HAS_MULTI_COMPUTE;
       } else {
          all_valid = false;
          agg |= HK_CMD_SUBMIT_ALL_SLOW_MASK;

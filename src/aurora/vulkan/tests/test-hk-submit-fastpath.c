@@ -74,6 +74,9 @@ test_submit_flags(void)
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE |
            HK_CMD_SUBMIT_HAS_CDM_ATOMICS));
    cdm_cs.uses_global_atomics = false;
+   hk_cmd_buffer_finalize_submit_flags(&cdm_cb);
+   assert(cdm_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE));
 
    /* Individual slow-path features each set their exact bit. */
    struct hk_cmd_buffer feat_cb;
@@ -228,6 +231,68 @@ test_submit_flags(void)
    uint32_t agg = hk_submit_aggregate_flags(&sub1, &err);
    assert(!err);
    assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
+
+   /* Multi-CB mixed submit with a single VDM CB and a single compute CB (plus
+    * empty barrier CBs) keeps MULTI_VDM, MULTI_COMPUTE, and RPACK_LINKED clear
+    * so render and compute packing fast-path out without scanning. */
+   struct vk_command_buffer *list_mixed[4] = {
+      &empty_cb.vk, &cdm_cb.vk, &vdm_cb.vk, &empty_cb.vk,
+   };
+   struct vk_queue_submit sub_mixed = {
+      .command_buffer_count = 4,
+      .command_buffers = list_mixed,
+   };
+   agg = hk_submit_aggregate_flags(&sub_mixed, &err);
+   assert(!err);
+   assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+                  HK_CMD_SUBMIT_HAS_COMPUTE));
+
+   /* Two VDM CBs set HK_CMD_SUBMIT_HAS_MULTI_VDM. */
+   struct vk_command_buffer *list_2vdm[3] = {
+      &vdm_cb.vk, &empty_cb.vk, &vdm_cb.vk,
+   };
+   struct vk_queue_submit sub_2vdm = {
+      .command_buffer_count = 3,
+      .command_buffers = list_2vdm,
+   };
+   agg = hk_submit_aggregate_flags(&sub_2vdm, &err);
+   assert(!err);
+   assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+                  HK_CMD_SUBMIT_HAS_MULTI_VDM));
+
+   /* Two compute CBs set HK_CMD_SUBMIT_HAS_MULTI_COMPUTE. */
+   struct vk_command_buffer *list_2cdm[3] = {
+      &cdm_cb.vk, &vdm_cb.vk, &cdm_cb.vk,
+   };
+   struct vk_queue_submit sub_2cdm = {
+      .command_buffer_count = 3,
+      .command_buffers = list_2cdm,
+   };
+   agg = hk_submit_aggregate_flags(&sub_2cdm, &err);
+   assert(!err);
+   assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+                  HK_CMD_SUBMIT_HAS_COMPUTE | HK_CMD_SUBMIT_HAS_MULTI_COMPUTE));
+
+   /* A single VDM CB with previously linked tails or rebased tables sets
+    * HK_CMD_SUBMIT_HAS_RPACK_LINKED so hk_render_pack_runs() restores it. */
+   struct hk_cmd_buffer linked_vdm = vdm_cb;
+   linked_vdm.render_pack.linked = 1;
+   struct vk_command_buffer *list_linked[2] = {&linked_vdm.vk, &empty_cb.vk};
+   struct vk_queue_submit sub_linked = {
+      .command_buffer_count = 2,
+      .command_buffers = list_linked,
+   };
+   agg = hk_submit_aggregate_flags(&sub_linked, &err);
+   assert(!err);
+   assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+                  HK_CMD_SUBMIT_HAS_RPACK_LINKED));
+
+   linked_vdm.render_pack.linked = 0;
+   linked_vdm.render_pack.has_rebased_tables = true;
+   agg = hk_submit_aggregate_flags(&sub_linked, &err);
+   assert(!err);
+   assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+                  HK_CMD_SUBMIT_HAS_RPACK_LINKED));
 
    /* Unfinalized (synthetic/test) CB falls back conservatively to ALL_SLOW. */
    struct hk_cmd_buffer unfinalized_cb;
