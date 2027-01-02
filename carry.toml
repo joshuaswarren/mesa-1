@@ -22,3 +22,9 @@ commit = "1158188b3a82d6ab88cc4fea7c97dc42b60b9556"
 commits = ["bf3abfc17e2896de346d8ecc16312ac37ee0fc6b", "63227ec1f4961e7328558306e12fbe90dd67bb07", "f3c8b27c4a31c622ef80928e39f59c350cf8cb76", "1158188b3a82d6ab88cc4fea7c97dc42b60b9556"]
 why = "defer strong CDM flushes across coherent global-store transfers (excluding generic non-transfer MEMORY_READ consumers) and batch consecutive same-block-size AGX3/M5 native tiled uploads (including small mip tiles < 64 elements) into one compute dispatch; merged upstream (c0d0b8b6807b), carried until rtb-1 intake includes it"
 note = "clean 4-commit rebase of merged upstream aurora-silicon/mesa#2905 (f29fa37019c..0251f213196) onto rtb-1 bf3dbbe67b2d (tag carry-input/2905-1158188b3a82; drops hk_g17p_block_upload_supported drain hunk absent in bf3dbbe67b2d); cherry-picks cleanly with zero conflicts"
+
+[[carry]]
+pr = "aurora-silicon/mesa#3360"
+commit = "0668b36839e1600e49d06723d29d1fd9b571a0c3"
+why = "raise G18G (M6) CDM stream launch cap HK_G18_BATCH_LAUNCHES from 64 to 256 to cut per-token stream submit boundaries (~10 -> ~3, +12.8% M6 Qwen3-4B-4bit decode: 36.26 -> 40.90 tok/s, bit-identical output); merged upstream (b208e8bd73bc), carried until rtb-1 intake includes it"
+note = "clean cherry-pick of merged upstream aurora-silicon/mesa#3360 (b208e8bd73bc486f1f62b34c282a0edac0ea6694, commit 463356340aa1) onto rtb-1 bf3dbbe67b2d (tag carry-input/3360-0668b36839e; omits test-hk-tess-batch.c hunk from 10a9eadca691 absent on bf3dbbe67b2d); cherry-picks cleanly onto carry/aurora-7.3 (3373905f2dc) with zero conflicts"
