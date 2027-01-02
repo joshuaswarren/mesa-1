@@ -742,6 +742,101 @@ check_in_pass(bool secondary)
       PROC(FreeCommandBuffers)(device, pool, 1, &second);
 }
 
+/* Small vkCmdFillBuffer (<= HK_IMM_FILL_MAX_BYTES) coalesces into
+ * cs->imm_writes and stays in place on an occupied unsealed compute stream
+ * across all chips (including G18G/AGX3D), while wider fills drain queued
+ * immediate writes before dispatching. */
+static void
+check_small_fill_coalesce(void)
+{
+   context = "small fill coalesce";
+   /* 1. Burst of 4B + 16B fills coalesces into one stream and one launch,
+    *    and duplicate writes to the same address deduplicate to the latest
+    *    value. */
+   {
+      VkCommandBuffer cb = begin();
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 0, 4, 0x11111111u);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 0, 4, 0x22222222u);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 4, 4, 0x33333333u);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 16, 16, 0x44444444u);
+      const struct hk_cs *cs = cmd->current_cs.cs;
+      const struct shape before = shape(cb);
+      const struct libagx_imm_write *first =
+         cs && queued(cs) > 0
+            ? util_dynarray_element(&cs->imm_writes, struct libagx_imm_write, 0)
+            : NULL;
+      report(queued(cs) == 6 && !cs->imm_writes_ordered && first &&
+                first->value == 0x22222222u && before.streams == 1 &&
+                before.launches == 1,
+             "burst coalesces and deduplicates");
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      const struct shape after = shape(cb);
+      report(after.streams == 1 && after.launches == 1 && !queued(after.last_compute),
+             "burst drains into one launch");
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* 2. Small 4B fill after an occupied unsealed compute stream (wider fill)
+    *    stays on the same compute stream instead of rotating on G18G. */
+   {
+      VkCommandBuffer cb = begin();
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 0, MARKER_BYTES, 0xaaaaaaaau);
+      const struct hk_cs *first_cs = cmd->current_cs.cs;
+      PROC(CmdFillBuffer)(cb, buffers[COPY], MARKER_BYTES, 4, 0xbbbbbbbbu);
+      const struct shape before = shape(cb);
+      report(first_cs != NULL && cmd->current_cs.cs == first_cs &&
+                first_cs->stats.cmds > 0 && queued(first_cs) == 1 &&
+                before.streams == 1,
+             "small fill reuses occupied compute stream");
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      const struct shape after = shape(cb);
+      report(after.streams == 1 && after.launches == 2 &&
+                !queued(after.last_compute),
+             "occupied stream drains in place");
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* 3. Wider fill after a small fill drains queued imm_writes first so
+    *    command order is preserved. */
+   {
+      VkCommandBuffer cb = begin();
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 0, 4, 0xccccccccu);
+      PROC(CmdFillBuffer)(cb, buffers[COPY], 0, MARKER_BYTES, 0xddddddddu);
+      const struct hk_cs *cs = cmd->current_cs.cs;
+      const struct shape before = shape(cb);
+      report(cs != NULL && queued(cs) == 0 && before.streams == 1 &&
+                before.launches == 2,
+             "wider fill drains queued small fill first");
+      finish(cb);
+   }
+
+   /* 4. Unordered small fill burst past 64 words sets imm_writes_may_dup
+    *    instead of imm_writes_ordered so large bursts keep parallel
+    *    libagx_write_u32s() after O(N) deduplication at drain time. */
+   {
+      VkCommandBuffer cb = begin();
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      for (unsigned i = 0; i < 80; ++i) {
+         const VkDeviceSize off = (VkDeviceSize)(i % 64) * 4u;
+         PROC(CmdFillBuffer)(cb, buffers[COPY], off, 4, 0x50000000u + i);
+      }
+      const struct hk_cs *cs = cmd->current_cs.cs;
+      report(cs != NULL && queued(cs) == 80 && !cs->imm_writes_ordered &&
+                cs->imm_writes_may_dup,
+             "large unordered fill burst marks may_dup without ordered");
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      const struct shape after = shape(cb);
+      report(after.streams == 1 && after.launches == 1 &&
+                !queued(after.last_compute) &&
+                !after.last_compute->imm_writes_may_dup,
+             "large unordered fill burst drains in one launch");
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+}
+
 int
 main(void)
 {
@@ -824,6 +919,7 @@ main(void)
    check_copy_between();
    check_in_pass(false);
    check_in_pass(true);
+   check_small_fill_coalesce();
 
    context = "teardown";
    for (unsigned i = 0; i < NUM_TARGETS; ++i) {

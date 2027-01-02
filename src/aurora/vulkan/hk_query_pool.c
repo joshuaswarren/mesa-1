@@ -610,6 +610,75 @@ hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_note_dispatched_imm_write_queries(dst);
 }
 
+/* Deduplicate unordered LIBAGX_IMM_WRITE_STORE entries in place (last write
+ * wins per address) so large unordered batches run in parallel via
+ * libagx_write_u32s() without parallel write-write races. Returns false if any
+ * non-store entry is present or allocation fails (caller falls back to
+ * ordered). */
+static bool
+hk_dedup_imm_writes(struct libagx_imm_write *writes, uint32_t *count_inout)
+{
+   const uint32_t count = *count_inout;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (writes[i].kind != LIBAGX_IMM_WRITE_STORE)
+         return false;
+   }
+
+   if (count > (UINT32_MAX / 4u))
+      return false;
+   const uint32_t cap = util_next_power_of_two(MAX2(count * 2u, 16u));
+   const uint32_t mask = cap - 1u;
+
+   uint32_t stack_ht[2048];
+   uint32_t *ht = stack_ht;
+   if (cap > ARRAY_SIZE(stack_ht)) {
+      ht = calloc(cap, sizeof(*ht));
+      if (!ht)
+         return false;
+   } else {
+      memset(ht, 0, cap * sizeof(*ht));
+   }
+
+   uint32_t out = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t addr = writes[i].address;
+      uint32_t slot =
+         (uint32_t)(((addr >> 2) * UINT64_C(11400714819323198485)) >> 32) &
+         mask;
+      while (ht[slot] != 0) {
+         const uint32_t idx = ht[slot] - 1u;
+         if (writes[idx].address == addr) {
+            writes[idx].value = writes[i].value;
+            goto next_entry;
+         }
+         slot = (slot + 1u) & mask;
+      }
+      writes[out] = writes[i];
+      ht[slot] = out + 1u;
+      out++;
+   next_entry:;
+   }
+
+   if (ht != stack_ht)
+      free(ht);
+
+   *count_inout = out;
+   return true;
+}
+
+static inline void
+hk_return_imm_writes_buf(struct hk_cs *cs, struct util_dynarray *writes)
+{
+   if (!cs->imm_writes.data && writes->data &&
+       writes->capacity <= HK_CS_DYNARRAY_MAX_RETAIN) {
+      util_dynarray_clear(writes);
+      cs->imm_writes = *writes;
+      *writes = UTIL_DYNARRAY_INIT;
+   } else {
+      util_dynarray_fini(writes);
+   }
+}
+
 void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -631,10 +700,12 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct util_dynarray writes = cs->imm_writes;
    cs->imm_writes = UTIL_DYNARRAY_INIT;
    const bool need_flush = cs->imm_writes_need_flush;
-   const bool ordered = cs->imm_writes_ordered;
+   bool ordered = cs->imm_writes_ordered;
+   const bool may_dup = cs->imm_writes_may_dup;
    const bool sparse_dst = cs->imm_writes_sparse_dst;
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+   cs->imm_writes_may_dup = false;
    cs->imm_writes_sparse_dst = false;
 
    if (cs->sync.heap_reset_only) {
@@ -658,10 +729,24 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       util_dynarray_num_elements(&writes, struct libagx_imm_write);
    assert(count > 0);
 
-   uint64_t params = hk_pool_upload(cmd, writes.data, writes.size, 16);
-   if (vk_command_buffer_has_error(&cmd->vk)) {
-      util_dynarray_fini(&writes);
-      return;
+   if (!ordered && may_dup && count > 1) {
+      if (hk_dedup_imm_writes(writes.data, &count))
+         writes.size = (size_t)count * sizeof(struct libagx_imm_write);
+      else
+         ordered = true;
+   }
+
+   const struct libagx_imm_write *first =
+      util_dynarray_element(&writes, struct libagx_imm_write, 0);
+   const bool single_store =
+      count == 1 && first->kind == LIBAGX_IMM_WRITE_STORE;
+   uint64_t params = 0;
+   if (!single_store) {
+      params = hk_pool_upload(cmd, writes.data, writes.size, 16);
+      if (vk_command_buffer_has_error(&cmd->vk)) {
+         hk_return_imm_writes_buf(cs, &writes);
+         return;
+      }
    }
 
    /* Hold deferred clears across the precompiled dispatch so the stream getter
@@ -701,7 +786,10 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       bool pinned = cmd->sync.pin_cs;
       cmd->current_cs.cs = cs;
       cmd->sync.pin_cs = true;
-      if (ordered && count > 1) {
+      if (single_store) {
+         libagx_write_u32(cmd, agx_1d(1), base_barrier, first->address,
+                          first->value);
+      } else if (ordered && count > 1) {
          libagx_write_u32s_ordered(cmd, agx_1d(1), base_barrier, params, count);
       } else {
          libagx_write_u32s(cmd, agx_1d(count), base_barrier, params);
@@ -741,7 +829,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
       if (!vk_command_buffer_has_error(&cmd->vk))
          hk_finish_dispatched_imm_writes(cmd, cs, dst, &writes);
-      util_dynarray_fini(&writes);
+      hk_return_imm_writes_buf(cs, &writes);
       return;
    }
 
@@ -750,7 +838,10 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * non-heap write or cache flush already promoted cs above. */
    const bool saved_heap_rec = cmd->sync.heap_reset_recording;
    cmd->sync.heap_reset_recording = cs->sync.heap_reset_only;
-   if (ordered && count > 1) {
+   if (single_store) {
+      libagx_write_u32(cmd, agx_1d(1), base_barrier | AGX_POSTGFX,
+                       first->address, first->value);
+   } else if (ordered && count > 1) {
       libagx_write_u32s_ordered(cmd, agx_1d(1), base_barrier | AGX_POSTGFX,
                                 params, count);
    } else {
@@ -787,7 +878,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cmd->state.deferred_clear_hold = saved_hold;
    if (!vk_command_buffer_has_error(&cmd->vk))
       hk_finish_dispatched_imm_writes(cmd, cs, dst, &writes);
-   util_dynarray_fini(&writes);
+   hk_return_imm_writes_buf(cs, &writes);
 }
 
 void

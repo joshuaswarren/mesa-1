@@ -51,6 +51,17 @@ test_copy_update_opt(void)
    assert(!hk_update_buffer_use_imm_writes(2, 16));
    assert(!hk_update_buffer_use_imm_writes(0, 6));
 
+   /* Small fill coalescing window: 4..16 B, 4-byte aligned. */
+   assert(!hk_fill_buffer_use_imm_writes(0, 0));
+   assert(hk_fill_buffer_use_imm_writes(0, 4));
+   assert(hk_fill_buffer_use_imm_writes(4, 8));
+   assert(hk_fill_buffer_use_imm_writes(8, 12));
+   assert(hk_fill_buffer_use_imm_writes(128, 16));
+   assert(!hk_fill_buffer_use_imm_writes(0, 20));
+   assert(!hk_fill_buffer_use_imm_writes(0, 64));
+   assert(!hk_fill_buffer_use_imm_writes(2, 16));
+   assert(!hk_fill_buffer_use_imm_writes(0, 6));
+
    /* Bulk/tail split preserves 16 B uvec4 bulk copies for aligned updates. */
    uint64_t bulk = 0, tail = 0;
    assert(!hk_update_buffer_split_bulk_tail(0x1000, 0x2000, 16, &bulk, &tail));

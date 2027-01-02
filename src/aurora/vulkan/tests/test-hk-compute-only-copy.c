@@ -3992,11 +3992,37 @@ test_fill_uint4_vectorized_64b_tails(void)
    buf.vk.size = 2 * 1024 * 1024;
    buf.vk.device_address = UINT64_C(0x40000000);
 
-   const uint32_t tail_counts[] = {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 65537};
+   const uint32_t tail_counts[] = {2, 3, 4, 5, 7, 8, 9, 12, 16, 65537};
    const uint32_t sentinel[4] = {0xdeadbeefu, 0xbaadf00du, 0xfeedfaceu,
                                  0xcafebabeu};
    const uint32_t fill_val[4] = {0x11223344u, 0x11223344u, 0x11223344u,
                                  0x11223344u};
+
+   /* 16 B (1 uint4) small fill coalesces into cs->imm_writes instead of
+    * dispatching libagx_fill_uint4, while still noting cover_notes. */
+   {
+      struct hk_cs imm_cs = {0};
+      imm_cs.cmd = cmd;
+      imm_cs.type = HK_CS_CDM;
+      hk_drm_attachment_set_init(&imm_cs.compute_attachments);
+      cmd->current_cs.cs = &imm_cs;
+      reset_counters();
+      hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf),
+                       0, 16, fill_val[0]);
+      assert(!strcmp(hk_cover_range_miss(&fill_mem, 4095, 2), "gpu_written(fill)"));
+      assert(!hk_cover_range_miss(&fill_mem, 0, 4096));
+      assert(!hk_cover_range_miss(&fill_mem, 4096 + 16, 1));
+      assert(fill_dispatch_count == 0);
+      assert(imm_cs.imm_writes.size == 4 * sizeof(struct libagx_imm_write));
+      for (unsigned w = 0; w < 4; ++w) {
+         struct libagx_imm_write *e =
+            util_dynarray_element(&imm_cs.imm_writes, struct libagx_imm_write, w);
+         assert(e->address == buf.vk.device_address + w * 4u);
+         assert(e->value == fill_val[0]);
+      }
+      util_dynarray_fini(&imm_cs.imm_writes);
+      cmd->current_cs.cs = NULL;
+   }
 
    for (unsigned i = 0; i < ARRAY_SIZE(tail_counts); ++i) {
       const uint32_t n = tail_counts[i];
@@ -5339,7 +5365,7 @@ test_explicit_barriers_agx2_copy_and_fill(void)
       hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf_a),
                        0, 64, 0x12345678u);
       hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf_b),
-                       4, 12, 0xdeadbeefu);
+                       4, 20, 0xdeadbeefu);
       hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(cmd), &copy_ab);
       uint8_t update_data[512] = {0};
       hk_CmdUpdateBuffer(hk_cmd_buffer_to_handle(cmd),
@@ -5372,7 +5398,7 @@ test_explicit_barriers_agx2_copy_and_fill(void)
       hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf_a),
                        0, 64, 0x1u);
       hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf_b),
-                       4, 12, 0x2u);
+                       4, 20, 0x2u);
       assert(precomp_launch_count == 6);
       for (unsigned i = 0; i < 6; ++i)
          assert(precomp_launches[i].barrier == AGX_BARRIER_ALL);

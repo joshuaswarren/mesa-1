@@ -18485,6 +18485,49 @@ hk_xfer_fill_buffer_global(struct hk_cmd_buffer *cmd, uint64_t address,
 }
 
 static void
+hk_append_imm_write_dedup(struct hk_cs *cs, uint64_t addr, uint32_t value,
+                          bool ordered)
+{
+   if (!cs->imm_writes.data)
+      cs->imm_writes = UTIL_DYNARRAY_INIT;
+
+   unsigned n =
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write);
+
+   /* Ordered batches (containing buffer markers) preserve exact submission
+    * order across distinct addresses via libagx_write_u32s_ordered(), so only
+    * coalesce back-to-back writes to the same address. Unordered small updates
+    * and fills deduplicate inline while small, then defer O(N) deduplication
+    * to hk_dispatch_imm_writes() so large batches still run in parallel via
+    * libagx_write_u32s() without O(N^2) recording cost or parallel races. */
+   if (ordered)
+      cs->imm_writes_ordered = true;
+   else if (!cs->imm_writes_ordered && n >= 64)
+      cs->imm_writes_may_dup = true;
+
+   if (cs->imm_writes_ordered || cs->imm_writes_may_dup) {
+      if (n > 0) {
+         struct libagx_imm_write *last =
+            util_dynarray_element(&cs->imm_writes, struct libagx_imm_write,
+                                  n - 1);
+         if (last->address == addr) {
+            last->value = value;
+            return;
+         }
+      }
+   } else {
+      util_dynarray_foreach(&cs->imm_writes, struct libagx_imm_write, w) {
+         if (w->address == addr) {
+            w->value = value;
+            return;
+         }
+      }
+   }
+   struct libagx_imm_write imm = {.address = addr, .value = value};
+   util_dynarray_append(&cs->imm_writes, imm);
+}
+
+static void
 hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
 {
@@ -18492,10 +18535,39 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   /* VK_WHOLE_SIZE fills only complete 32-bit words. */
+   const VkDeviceSize size =
+      vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
+   if (!size)
+      return;
+
+   if (hk_fill_buffer_use_imm_writes(dstOffset, size)) {
+      const uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+      if (likely(addr && size <= UINT64_MAX - addr)) {
+         const bool saved_imm = cmd->state.imm_write_recording;
+         cmd->state.imm_write_recording = true;
+         struct hk_cs *cs =
+            hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+         cmd->state.imm_write_recording = saved_imm;
+         if (cs) {
+            const uint32_t words = (uint32_t)(size / sizeof(uint32_t));
+            for (uint32_t w = 0; w < words; ++w) {
+               hk_append_imm_write_dedup(
+                  cs, addr + (uint64_t)w * sizeof(uint32_t), data, false);
+            }
+            if (unlikely(hk_buffer_sparse_unmapped_dst(dev, buffer)))
+               cs->imm_writes_sparse_dst = true;
+            return;
+         }
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+   }
+
+   if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
+      hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
+
    if (agx_chip_agx3_path(dev->dev.chip)) {
-      /* VK_WHOLE_SIZE fills only complete 32-bit words. */
-      VkDeviceSize size =
-         vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
       uint64_t address =
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
@@ -18602,46 +18674,6 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    cmd->state.xfer_global_store_recording = was_global_store;
    if (track_overlap)
       hk_xfer_overlap_end(cmd, was_overlap);
-}
-
-static void
-hk_append_imm_write_dedup(struct hk_cs *cs, uint64_t addr, uint32_t value,
-                          bool ordered)
-{
-   if (!cs->imm_writes.data)
-      cs->imm_writes = UTIL_DYNARRAY_INIT;
-
-   unsigned n =
-      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write);
-
-   /* Ordered batches (containing buffer markers) preserve exact submission
-    * order across distinct addresses via libagx_write_u32s_ordered(), so only
-    * coalesce back-to-back writes to the same address. Unordered 4B updates
-    * deduplicate across the batch while small, then switch to the ordered
-    * kernel to bound CPU scan cost without risking parallel write races. */
-   if (ordered || n >= 64)
-      cs->imm_writes_ordered = true;
-
-   if (cs->imm_writes_ordered) {
-      if (n > 0) {
-         struct libagx_imm_write *last =
-            util_dynarray_element(&cs->imm_writes, struct libagx_imm_write,
-                                  n - 1);
-         if (last->address == addr) {
-            last->value = value;
-            return;
-         }
-      }
-   } else {
-      util_dynarray_foreach(&cs->imm_writes, struct libagx_imm_write, w) {
-         if (w->address == addr) {
-            w->value = value;
-            return;
-         }
-      }
-   }
-   struct libagx_imm_write imm = {.address = addr, .value = value};
-   util_dynarray_append(&cs->imm_writes, imm);
 }
 
 static void

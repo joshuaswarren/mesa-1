@@ -5024,6 +5024,10 @@ struct hk_cs {
    /* True if queued imm_writes must execute in strict submission order
     * (e.g. VK_AMD_buffer_marker writes across distinct addresses). */
    bool imm_writes_ordered;
+   /* True if an unordered imm_writes batch grew past the inline linear-scan
+    * dedup window and may contain duplicate addresses to deduplicate at
+    * dispatch time before running parallel libagx_write_u32s(). */
+   bool imm_writes_may_dup;
    /* True if any queued imm_write targets a sparse residency buffer on a
     * soft-fault unmapped chip; transferred to has_unflushed_sparse_xfer_dst
     * when hk_dispatch_imm_writes() emits the write launch. */
@@ -11112,19 +11116,6 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          *ptr = NULL;
    }
 
-   /* On G18G/HAL300, precompiled helper dispatches rotate off an occupied
-    * compute stream. Give queued imm_writes their own empty stream before
-    * publishing it as a source dependency so draining later emits in place
-    * rather than appending a helper after later dependent streams. */
-   if (compute && *ptr && cmd->state.imm_write_recording &&
-       (*ptr)->stats.cmds > 0 &&
-       agx_chip_isa_encoding(hk_cmd_buffer_device(cmd)->dev.chip) ==
-          AGX_ISA_ENCODING_AGX3D) {
-      hk_cmd_buffer_end_compute_internal(cmd, ptr);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return NULL;
-   }
-
    if ((*ptr) != NULL && compute && ptr == &cmd->current_cs.post_gfx &&
        (*ptr)->sync.heap_reset_only && !cmd->sync.heap_reset_recording &&
        !cmd->sync.pin_cs) {
@@ -12087,6 +12078,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+   cs->imm_writes_may_dup = false;
    cs->imm_writes_sparse_dst = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
@@ -12140,6 +12132,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
+   cs->imm_writes_may_dup = false;
    cs->imm_writes_sparse_dst = false;
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);

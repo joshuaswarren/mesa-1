@@ -17,11 +17,25 @@
  * staying well within the 64-entry unordered deduplication window. */
 #define HK_IMM_UPDATE_MAX_BYTES 64u
 
+/* Maximum vkCmdFillBuffer payload size (in bytes) coalesced into cs->imm_writes.
+ * Each 4 B filled word expands to a 16 B libagx_imm_write entry (4x staging
+ * amplification), so cap fills at 16 B (1..4 u32 words: counters, atomics,
+ * 12 B VkDispatchIndirectCommand, and 16 B VkDrawIndirectCommand) while wider
+ * fills keep vectorized fill dispatches without staging overhead. */
+#define HK_IMM_FILL_MAX_BYTES 16u
+
 static inline bool
 hk_update_buffer_use_imm_writes(uint64_t dst_offset, uint64_t range)
 {
    return range > 0 && range <= HK_IMM_UPDATE_MAX_BYTES &&
           ((dst_offset | range) & 3u) == 0;
+}
+
+static inline bool
+hk_fill_buffer_use_imm_writes(uint64_t dst_offset, uint64_t fill_size)
+{
+   return fill_size > 0 && fill_size <= HK_IMM_FILL_MAX_BYTES &&
+          ((dst_offset | fill_size) & 3u) == 0;
 }
 
 /* Retain 16-byte uvec4 vectorization for the bulk of a 16-byte-aligned

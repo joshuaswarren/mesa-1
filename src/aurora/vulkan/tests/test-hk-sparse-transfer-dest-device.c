@@ -773,8 +773,9 @@ main(void)
       failed |= !ok;
    }
 
-   /* 11. vkCmdFillBuffer into sparse residency keeps vk_meta_fill_buffer_addr
-    *     fast path and defers ONE memory-scoped flush to the consumer. */
+   /* 11. Large vkCmdFillBuffer (>16 B) into sparse residency keeps
+    *     vk_meta_fill_buffer_addr fast path and defers ONE memory-scoped
+    *     flush to the consumer. */
    begin_cb();
    fill_addr_calls = 0;
    PROC(CmdFillBuffer)(cb, sparse_none, 0, 65536, 0x11223344);
@@ -796,6 +797,34 @@ main(void)
       end_cb(
          "fill sparse residency keeps vk_meta_fill_buffer_addr + deferred mem flush",
          fill_fast && disp_flushed);
+   }
+
+   /* 11a. Small vkCmdFillBuffer (<=16 B) into sparse residency keeps imm_writes
+    *      fast path and flushes memory after draining at the consumer barrier. */
+   begin_cb();
+   fill_addr_calls = 0;
+   PROC(CmdFillBuffer)(cb, sparse_none, 0, 16, 0x11223344);
+   {
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      struct hk_cs *cs = cmd->current_cs.cs;
+      const bool queued_imm =
+         fill_addr_calls == 0 && cs &&
+         cs->imm_writes.size == 4 * sizeof(struct libagx_imm_write) &&
+         cs->imm_writes_sparse_dst == unmapped && cmd_cs_cmds() == 0;
+      cts_transfer_to_compute_barrier(sparse_none);
+      cs = cmd->current_cs.cs;
+      const bool drained_deferred =
+         cs && cs->imm_writes.size == 0 && !cs->imm_writes_sparse_dst &&
+         cs->stats.cmds > 0 &&
+         cs->has_unflushed_sparse_xfer_dst == (unmapped && !inline_g18_mem);
+      const uint8_t *boundary = (const uint8_t *)cs->current;
+      dispatch_read();
+      const bool disp_flushed =
+         boundary_has_mem_flush(cs, boundary) == expect_sparse_mem &&
+         !cs->has_unflushed_sparse_xfer_dst;
+      end_cb(
+         "small fill sparse residency keeps imm_writes + deferred mem flush",
+         queued_imm && drained_deferred && disp_flushed);
    }
 
    /* 12a. Small vkCmdUpdateBuffer into sparse residency keeps imm_writes fast

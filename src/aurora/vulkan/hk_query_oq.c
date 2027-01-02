@@ -273,6 +273,8 @@ hk_move_oq_writes(struct hk_cs *dst, struct hk_cs *src)
       dst->imm_writes_need_flush = true;
    if (src->imm_writes_ordered)
       dst->imm_writes_ordered = true;
+   if (src->imm_writes_may_dup)
+      dst->imm_writes_may_dup = true;
    if (src->imm_write_query_untracked)
       dst->imm_write_query_untracked = true;
    util_dynarray_foreach(&src->imm_write_query_ranges,
